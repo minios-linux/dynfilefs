@@ -1,0 +1,29 @@
+From: MiniOS Linux <build@minios.dev>
+Subject: [PATCH] libfuse: enable static builds
+
+Dynblk is shipped in an initramfs as a static musl executable. Buildroot's
+libfuse2 package disables static configurations and assumes a shared library
+during target installation even though libfuse2 itself produces libfuse.a.
+
+--- a/package/libfuse/Config.in
++++ b/package/libfuse/Config.in
+@@ -3,2 +3,0 @@
+-	# Really doesn't like static, see fuse/lib/fuse.c
+-	depends on !BR2_STATIC_LIBS
+@@ -12 +10 @@
+-comment "libfuse needs a toolchain w/ threads, dynamic library"
++comment "libfuse needs a toolchain w/ threads"
+@@ -14 +12 @@
+-	depends on !BR2_TOOLCHAIN_HAS_THREADS || BR2_STATIC_LIBS
++	depends on !BR2_TOOLCHAIN_HAS_THREADS
+--- a/package/libfuse/libfuse.mk
++++ b/package/libfuse/libfuse.mk
+@@ -34,0 +35,6 @@
++ifeq ($(BR2_STATIC_LIBS),y)
++define LIBFUSE_INSTALL_TARGET_CMDS
++	mkdir -p $(TARGET_DIR)/usr/lib
++	cp -dpf $(STAGING_DIR)/usr/lib/libfuse.a $(TARGET_DIR)/usr/lib/
++endef
++else
+@@ -38,0 +45 @@
++endif

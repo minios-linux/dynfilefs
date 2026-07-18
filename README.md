@@ -1,76 +1,82 @@
-# dynfilefs
-Fuse filesystem for dynamically-enlarged file (can be mounted as loop device too)
+# dynblk
 
-usage: ./dynfilefs -f storage_file -m mount_dir [ -s size_MB ] [ -p split_size_MB ] [ -d ]
+`dynblk` exposes dynamically allocated block storage as a regular file through
+FUSE2. The resulting `virtual.dat` can be used with loop devices, filesystem
+tools, and disk-image utilities.
 
-Mount filesystem to [mount_dir], provide a virtual file [mount_dir]/virtual.dat of size [size_MB]
-All changes made to virtual.dat file are stored to [storage_file] file(s)
-```
-  -d                       - Debug mode; do not fork to background
+This project is a compatibility-focused fork of
+[DynFileFS](https://github.com/Tomas-M/dynfilefs). It uses the upstream version
+number and preserves the DynFileFS format 400 on-disk layout. The inherited
+on-disk banner is intentionally unchanged so existing storage remains readable
+and writable by both dynblk and DynFileFS 4.04.
 
-  --file [storage_file]
-  [storage_file]
-  -f [storage_file]        - Path to the file where changes to the virtual file will be stored.
-                           - The storage file is created with the provided name to store metadata,
-                             and then additional storage files are created with the same base name
-                             with extension suffixes such as .0, .1, .2, etc.
-                           - If the storage exists, it will be reused.
+The canonical commands are `dynblk` and `mount.dynblk`. The names `dynfilefs`
+and `mount.dynfilefs` are installed as compatibility aliases.
 
-  --mountdir [mount_dir]
-  [mount_dir]
-  -m [mount_dir]           - Specifies the directory where the filesystem will be mounted.
-                           - The directory must be empty, or the mount operation will be refused.
+## Requirements
 
-  --size [size_MB]
-  -o size=[size_MB]
-  -s [size_MB]             - Sets the size of the virtual.dat file in MB.
-                           - If storage file exists, you can specify bigger size_MB than before,
-                             in that case the size of virtual file will be enlarged.
-                           - If the specified size_MB is smaller than before, it will be ignored
-                             and the previous stored value of size_MB will be reused.
-                           - If the size is specified as +size_MB (note the plus sign prefix),
-                             then the virtual file will grow by size_MB if storage_file exists.
+- Linux with FUSE2 support
+- `libfuse2` for native dynamically linked builds
+- A loop-capable kernel when `virtual.dat` is mounted as a block image
 
-  --split [split_size_MB]
-  -o split=[split_size_MB]
-  -p [split_size_MB ]      - Sets the maximum data size per storage file. Multiple files
-                             will be created if [size_MB] > [split_size_MB].
-                             Beware that actual file size (including internal indexes) may be
-                             bigger than split_size_MB, so use max 4088 on FAT32 to be safe,
-                             because FAT32 does not support individual files bigger than 4GB.
-                           - This parameter is ignored if storage file exists,
-                             in that case the previous stored value is reused.
+Release Debian packages are native amd64 builds produced in an Ubuntu 18.04
+environment and use the system FUSE2 library. Static release binaries are
+i686/musl builds intended for initrd use; running them on amd64 requires kernel
+IA32 emulation. Static builds are smoke-tested in an Ubuntu 18.04 userland with
+the stock 4.15 kernel baseline.
+
+## Usage
+
+```text
+dynblk -f storage_file -m mount_dir [-s size_MB] [-p split_size_MB] [-d]
 ```
 
-Example usage:
+- `-f`, `--file`: base path for metadata and storage segments.
+- `-m`, `--mountdir`: empty directory where FUSE exposes `virtual.dat`.
+- `-s`, `--size`: virtual image size in MB. A larger value grows existing
+  storage; a `+` prefix grows it by the specified amount.
+- `-p`, `--split`: maximum data size in MB per storage segment.
+- `-d`: run in the foreground with debug output.
+- `-o size=N,split=N`: mount-helper form of the size and split options.
 
-    ./dynfilefs -f /tmp/changes.dat -s 1024 -m /mnt
-    mke2fs -F /mnt/virtual.dat
-    mount -o loop /mnt/virtual.dat /mnt
+Example:
 
-Usage in fstab
+```sh
+sudo install -d /var/lib/dynblk /mnt/dynblk /mnt/image
+sudo dynblk -f /var/lib/dynblk/changes.dat -s 1024 -m /mnt/dynblk
+sudo mke2fs -F /mnt/dynblk/virtual.dat
+sudo mount -o loop /mnt/dynblk/virtual.dat /mnt/image
 ```
-  /var/lib/changes.dat /var/lib/changes dynfilefs size=1024,split=1000 0 0
-  /var/lib/changes/virtual.dat /extra auto loop 0 0 
+
+Example `/etc/fstab` entries:
+
+```fstab
+/var/lib/dynblk/changes.dat /mnt/dynblk dynblk size=1024,split=1000 0 0
+/mnt/dynblk/virtual.dat /mnt/image auto loop 0 0
 ```
-How to compile:
 
-    ./autogen.sh
-    ./configure
-    make
+## Build
 
+```sh
+./autogen.sh
+./configure
+make -j"$(nproc)"
+make check
+```
 
-How to compile statically:
+Build a native Debian package with:
 
-    DynFileFS can be statically compiled with buildroot, but it's a bit tricky.
-    Read buildroot/README for more information. Tested on buildroot-2025.02.4
-    Pre-built static binary for newest version can be found in ./static/ directory.
+```sh
+dpkg-buildpackage -b -us -uc
+```
 
+Reproducible static i686/musl build instructions are in
+[`buildroot/README.md`](buildroot/README.md). Static binaries are not stored in
+the source repository; verified binaries and checksums are published with
+[GitHub releases](https://github.com/minios-linux/dynblk/releases).
 
+## License
 
-# WARNING!
-
-
-Master branch is work in progress, may be broken. See releases for "stable" versions.
-Latest version is 4.03 (2023)
-Releases can be found here: https://github.com/Tomas-M/dynfilefs/releases
+dynblk is distributed under the GNU General Public License, version 2 or later.
+See [`LICENSE`](LICENSE). Original DynFileFS authorship is retained in the
+source and on-disk compatibility banner.

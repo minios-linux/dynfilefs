@@ -1,4 +1,5 @@
-#!/bin/bash
+#!/bin/sh
+set -eu
 
-autoreconf -fi;
-rm -Rf autom4te*.cache;
+autoreconf -fi
+rm -rf autom4te.cache

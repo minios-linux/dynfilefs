@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  source-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y autoconf automake build-essential libfuse-dev
+      - name: Configure
+        run: ./autogen.sh && ./configure
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Test
+        run: make check
+
+  static-build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      BUILDROOT_VERSION: 2025.02.16
+      BUILDROOT_SHA256: 9dbc803fe020926cb1518c149466709576d19b94d4f806d8eb7ff354f3f16414
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y bc build-essential cpio file lintian rsync unzip wget
+      - name: Download Buildroot
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fL -o buildroot.tar.gz \
+            "https://buildroot.org/downloads/buildroot-${BUILDROOT_VERSION}.tar.gz"
+          printf '%s  %s\n' "$BUILDROOT_SHA256" buildroot.tar.gz | sha256sum -c -
+          tar -xzf buildroot.tar.gz
+      - name: Cache Buildroot downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/buildroot-${{ env.BUILDROOT_VERSION }}/dl
+          key: dynblk-buildroot-${{ env.BUILDROOT_VERSION }}-${{ hashFiles('buildroot/configs/dynblk_defconfig', 'buildroot/0001-libfuse-enable-static-build.patch') }}
+      - name: Enable static libfuse
+        working-directory: ${{ runner.temp }}/buildroot-${{ env.BUILDROOT_VERSION }}
+        run: patch -p1 < "$GITHUB_WORKSPACE/buildroot/0001-libfuse-enable-static-build.patch"
+      - name: Configure static i686 musl build
+        working-directory: ${{ runner.temp }}/buildroot-${{ env.BUILDROOT_VERSION }}
+        run: make O="$RUNNER_TEMP/dynblk-output" BR2_EXTERNAL="$GITHUB_WORKSPACE/buildroot" dynblk_defconfig
+      - name: Build static binary
+        working-directory: ${{ runner.temp }}/buildroot-${{ env.BUILDROOT_VERSION }}
+        run: make O="$RUNNER_TEMP/dynblk-output" -j"$(nproc)"
+      - name: Validate deliverable
+        run: |
+          binary="$RUNNER_TEMP/dynblk-output/target/usr/sbin/dynblk"
+          version=$(sed -n 's/^AC_INIT(\[dynblk\], \[\([^]]*\)\]).*/\1/p' configure.ac)
+          test -n "$version"
+          file "$binary"
+          file "$binary" | grep -q 'ELF 32-bit.*statically linked'
+          ! readelf -l "$binary" | grep -q 'INTERP'
+          ! strings "$binary" | grep -Eq 'UPX!|UPX0|UPX1|UPX2'
+          set +e
+          "$binary" > "$RUNNER_TEMP/dynblk-static-usage.txt" 2>&1
+          status=$?
+          set -e
+          test "$status" -eq 1
+          grep -q "dynblk $version" "$RUNNER_TEMP/dynblk-static-usage.txt"
+          test "$(readlink "$RUNNER_TEMP/dynblk-output/target/usr/sbin/dynfilefs")" = dynblk
+          test "$(readlink "$RUNNER_TEMP/dynblk-output/target/usr/sbin/mount.dynblk")" = dynblk
+          test "$(readlink "$RUNNER_TEMP/dynblk-output/target/usr/sbin/mount.dynfilefs")" = dynblk
+          mkdir release-assets
+          install -m 0755 "$binary" "release-assets/dynblk-${version}-linux-i686-musl"
+      - name: Smoke-test in Ubuntu 18.04 userland
+        run: |
+          static_binary=$(printf '%s\n' release-assets/dynblk-*-linux-i686-musl)
+          docker run --rm -v "$GITHUB_WORKSPACE/release-assets:/release-assets:ro" \
+            -e STATIC_BINARY="/${static_binary}" \
+            -e DYNBLK_VERSION="$(sed -n 's/^AC_INIT(\[dynblk\], \[\([^]]*\)\]).*/\1/p' configure.ac)" \
+            ubuntu:18.04 sh -c '
+            set +e
+            "$STATIC_BINARY" >/tmp/usage.txt 2>&1
+            status=$?
+            set -e
+            test "$status" -eq 1
+            grep -q "dynblk $DYNBLK_VERSION" /tmp/usage.txt
+          '
+      - name: Build dynamic Debian package in Ubuntu 18.04
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/source:ro" \
+            -v "$GITHUB_WORKSPACE/release-assets:/release-assets" \
+            ubuntu:18.04 sh -exc '
+              export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+              apt-get update
+              apt-get install -y autoconf automake build-essential debhelper libfuse-dev
+              mkdir -p /build/dynblk
+              tar -C /source --exclude=.git --exclude=release-assets -cf - . | \
+                tar -C /build/dynblk -xf -
+              cd /build/dynblk
+              dpkg-buildpackage -b -us -uc
+              cp ../dynblk_*.deb /release-assets/
+            '
+          deb=$(printf '%s\n' release-assets/dynblk_*.deb)
+          test -f "$deb"
+          lintian --fail-on error "$deb"
+      - name: Validate Debian package
+        run: |
+          deb=$(printf '%s\n' release-assets/dynblk_*.deb)
+          deb_root="$RUNNER_TEMP/dynblk-deb-root"
+          mkdir "$deb_root"
+          dpkg-deb -x "$deb" "$deb_root"
+          file "$deb_root/usr/sbin/dynblk" | grep -q 'dynamically linked'
+          test "$(readlink "$deb_root/usr/sbin/dynfilefs")" = dynblk
+          test "$(readlink "$deb_root/usr/sbin/mount.dynblk")" = dynblk
+          test "$(readlink "$deb_root/usr/sbin/mount.dynfilefs")" = dynblk
+          test -f "$deb_root/usr/share/man/man8/dynblk.8.gz"
+          test -L "$deb_root/usr/share/man/man8/dynfilefs.8.gz"
+          static_binary=$(printf '%s\n' release-assets/dynblk-*-linux-i686-musl)
+          (cd release-assets && sha256sum "$(basename "$static_binary")" "$(basename "$deb")" > SHA256SUMS)
+      - name: Publish GitHub release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^AC_INIT(\[dynblk\], \[\([^]]*\)\]).*/\1/p' configure.ac)
+          test "$GITHUB_REF_NAME" = "v$version"
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber

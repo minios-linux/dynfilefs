@@ -1,4 +1,4 @@
-AC_INIT([dynfilefs], [1.0])
+AC_INIT([dynblk], [4.5.0])
 AC_PREREQ([2.61])
 AC_CONFIG_HEADERS([config.h])
 AC_PROG_INSTALL
@@ -14,7 +14,7 @@ regular_CFLAGS="-Wall -Waggregate-return \
 AC_SUBST([regular_CPPFLAGS])
 AC_SUBST([regular_CFLAGS])
 
-# Minium requirements for utimensat(): Linux 2.6.22-rc1 and Glibc 2.6
+# Minimum requirements for utimensat(): Linux 2.6.22-rc1 and Glibc 2.6
 AC_MSG_CHECKING([for utimensat()])
 #
 # We need to check for __NR_utimensat too, because Glibc would

@@ -1,0 +1,15 @@
+.TH MOUNT.DYNBLK 8 "July 2026" "dynblk 4.5.0" "System Administration"
+.SH NAME
+mount.dynblk \- mount helper for DynFileFS dynamic block storage
+.SH SYNOPSIS
+.B mount.dynblk
+[options] storage_file mount_dir
+.SH DESCRIPTION
+.B mount.dynblk
+is the mount helper alias for
+.BR dynblk (8).
+It exposes the virtual block image from DynFileFS format 400 storage through
+FUSE.
+.SH SEE ALSO
+.BR dynblk (8),
+.BR mount (8)
