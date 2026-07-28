@@ -97,6 +97,15 @@ jobs:
               tar -C /source --exclude=.git --exclude=release-assets -cf - . | \
                 tar -C /build/dynblk -xf -
               cd /build/dynblk
+              version=$(dpkg-parsechangelog -S Version)
+              upstream_version=${version%-*}
+              source_date=$(date -d "$(dpkg-parsechangelog -S Date)" +%s)
+              tar --sort=name --mtime="@$source_date" --owner=0 --group=0 --numeric-owner \
+                --exclude=.git --exclude=debian --exclude=release-assets -cf - . | \
+                gzip -n >"../dynblk_${upstream_version}.orig.tar.gz"
+              dpkg-buildpackage -S -d -us -uc
+              cp ../dynblk_*.dsc ../dynblk_*.debian.tar.* ../dynblk_*_source.changes \
+                ../dynblk_*_source.buildinfo ../dynblk_*.orig.tar.* /release-assets/
               dpkg-buildpackage -b -us -uc
               cp ../dynblk_*.deb /release-assets/
             '
@@ -118,7 +127,7 @@ jobs:
               cp ../dynblk_*.deb /release-assets/
             '
           test "$(printf '%s\n' release-assets/dynblk_*.deb | wc -l)" -eq 2
-          lintian --fail-on error release-assets/dynblk_*.deb
+          lintian --fail-on error release-assets/dynblk_*.deb release-assets/dynblk_*.dsc
       - name: Validate Debian packages
         run: |
           for deb in release-assets/dynblk_*.deb; do
@@ -138,8 +147,16 @@ jobs:
             test -f "$deb_root/usr/share/man/man8/dynblk.8.gz"
             test -L "$deb_root/usr/share/man/man8/dynfilefs.8.gz"
           done
+          dsc=$(printf '%s\n' release-assets/dynblk_*.dsc)
+          source_root="$RUNNER_TEMP/dynblk-source"
+          dpkg-source -x "$dsc" "$source_root"
+          test -f "$source_root/dynblk.c"
+          test -f "$source_root/debian/control"
+          test -f "$source_root/debian/source/format"
           static_binary=$(printf '%s\n' release-assets/dynblk-*-linux-i686-musl)
-          (cd release-assets && sha256sum "$(basename "$static_binary")" dynblk_*.deb > SHA256SUMS)
+          (cd release-assets && sha256sum "$(basename "$static_binary")" dynblk_*.deb \
+            dynblk_*.dsc dynblk_*.tar.* dynblk_*_source.changes \
+            dynblk_*_source.buildinfo > SHA256SUMS)
       - name: Preserve branch build assets
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: actions/upload-artifact@v4
