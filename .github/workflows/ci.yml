@@ -100,23 +100,51 @@ jobs:
               dpkg-buildpackage -b -us -uc
               cp ../dynblk_*.deb /release-assets/
             '
-          deb=$(printf '%s\n' release-assets/dynblk_*.deb)
-          test -f "$deb"
-          lintian --fail-on error "$deb"
-      - name: Validate Debian package
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/source:ro" \
+            -v "$GITHUB_WORKSPACE/release-assets:/release-assets" \
+            ubuntu:18.04 sh -exc '
+              export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+              dpkg --add-architecture i386
+              apt-get update
+              apt-get install -y autoconf automake crossbuild-essential-i386 debhelper libfuse-dev:i386
+              mkdir -p /build/dynblk
+              tar -C /source --exclude=.git --exclude=release-assets -cf - . | \
+                tar -C /build/dynblk -xf -
+              cd /build/dynblk
+              dpkg-buildpackage -b -us -uc -ai386
+              cp ../dynblk_*.deb /release-assets/
+            '
+          test "$(printf '%s\n' release-assets/dynblk_*.deb | wc -l)" -eq 2
+          lintian --fail-on error release-assets/dynblk_*.deb
+      - name: Validate Debian packages
         run: |
-          deb=$(printf '%s\n' release-assets/dynblk_*.deb)
-          deb_root="$RUNNER_TEMP/dynblk-deb-root"
-          mkdir "$deb_root"
-          dpkg-deb -x "$deb" "$deb_root"
-          file "$deb_root/usr/sbin/dynblk" | grep -q 'dynamically linked'
-          test "$(readlink "$deb_root/usr/sbin/dynfilefs")" = dynblk
-          test "$(readlink "$deb_root/usr/sbin/mount.dynblk")" = dynblk
-          test "$(readlink "$deb_root/usr/sbin/mount.dynfilefs")" = dynblk
-          test -f "$deb_root/usr/share/man/man8/dynblk.8.gz"
-          test -L "$deb_root/usr/share/man/man8/dynfilefs.8.gz"
+          for deb in release-assets/dynblk_*.deb; do
+            arch=$(dpkg-deb -f "$deb" Architecture)
+            deb_root="$RUNNER_TEMP/dynblk-deb-root-$arch"
+            mkdir "$deb_root"
+            dpkg-deb -x "$deb" "$deb_root"
+            file "$deb_root/usr/sbin/dynblk" | grep -q 'dynamically linked'
+            case "$arch" in
+              amd64) file "$deb_root/usr/sbin/dynblk" | grep -q 'ELF 64-bit' ;;
+              i386) file "$deb_root/usr/sbin/dynblk" | grep -q 'ELF 32-bit' ;;
+              *) exit 1 ;;
+            esac
+            test "$(readlink "$deb_root/usr/sbin/dynfilefs")" = dynblk
+            test "$(readlink "$deb_root/usr/sbin/mount.dynblk")" = dynblk
+            test "$(readlink "$deb_root/usr/sbin/mount.dynfilefs")" = dynblk
+            test -f "$deb_root/usr/share/man/man8/dynblk.8.gz"
+            test -L "$deb_root/usr/share/man/man8/dynfilefs.8.gz"
+          done
           static_binary=$(printf '%s\n' release-assets/dynblk-*-linux-i686-musl)
-          (cd release-assets && sha256sum "$(basename "$static_binary")" "$(basename "$deb")" > SHA256SUMS)
+          (cd release-assets && sha256sum "$(basename "$static_binary")" dynblk_*.deb > SHA256SUMS)
+      - name: Preserve branch build assets
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dynblk-release-assets
+          path: release-assets/
+          retention-days: 1
       - name: Publish GitHub release assets
         if: startsWith(github.ref, 'refs/tags/v')
         env:
