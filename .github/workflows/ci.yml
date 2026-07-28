@@ -107,12 +107,12 @@ jobs:
               export DEBIAN_FRONTEND=noninteractive LC_ALL=C
               dpkg --add-architecture i386
               apt-get update
-              apt-get install -y autoconf automake crossbuild-essential-i386 debhelper libfuse-dev:i386
+              apt-get install -y autoconf automake debhelper gcc-multilib libc6-dev:i386 libfuse-dev:i386
               mkdir -p /build/dynblk
               tar -C /source --exclude=.git --exclude=release-assets -cf - . | \
                 tar -C /build/dynblk -xf -
               cd /build/dynblk
-              dpkg-buildpackage -b -us -uc -ai386
+              CC="gcc -m32" dpkg-buildpackage -b -us -uc -ai386
               cp ../dynblk_*.deb /release-assets/
             '
           test "$(printf '%s\n' release-assets/dynblk_*.deb | wc -l)" -eq 2
