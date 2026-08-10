@@ -431,6 +431,369 @@ static int test_storage_lock(void)
     return 0;
 }
 
+// --- helpers and fault injection for the transactional write path ------------
+
+static ssize_t failing_pwrite(int fd, const void *b, size_t n, off_t o)
+{
+    (void)fd; (void)b; (void)n; (void)o;
+    errno = EIO;
+    return -1;
+}
+
+static ssize_t enospc_pwrite(int fd, const void *b, size_t n, off_t o)
+{
+    (void)fd; (void)b; (void)n; (void)o;
+    errno = ENOSPC;
+    return -1;
+}
+
+static int failing_fdatasync(int fd)
+{
+    (void)fd;
+    errno = EIO;
+    return -1;
+}
+
+static int short_write_pending;
+
+static ssize_t short_once_pwrite(int fd, const void *buffer, size_t size,
+                                 off_t offset)
+{
+    if (short_write_pending && size > 1) {
+        short_write_pending = 0;
+        return pwrite(fd, buffer, size / 2, offset);
+    }
+    return pwrite(fd, buffer, size, offset);
+}
+
+static int fdatasync_calls;
+static int fail_fdatasync_call;
+
+static int staged_fdatasync(int fd)
+{
+    fdatasync_calls++;
+    if (fdatasync_calls == fail_fdatasync_call) {
+        errno = EIO;
+        return -1;
+    }
+    return fdatasync(fd);
+}
+
+static int pwrite_saw_write_lock;
+
+static ssize_t lock_checking_pwrite(int fd, const void *buffer, size_t size,
+                                    off_t offset)
+{
+    int result = pthread_mutex_trylock(&dynblk_mutex);
+
+    if (result == EBUSY) {
+        pwrite_saw_write_lock = 1;
+    } else if (result == 0) {
+        pthread_mutex_unlock(&dynblk_mutex);
+    }
+    return pwrite(fd, buffer, size, offset);
+}
+
+static void teardown_one_segment(void)
+{
+    if (indexes[0]) { free(indexes[0]); indexes[0] = NULL; }
+    if (files[0]) { fclose(files[0]); files[0] = NULL; }
+    hook_pwrite = pwrite;
+    hook_fdatasync = fdatasync;
+    degraded_readonly = 0;
+    short_write_pending = 0;
+    fdatasync_calls = 0;
+    fail_fdatasync_call = 0;
+    pwrite_saw_write_lock = 0;
+}
+
+static int setup_one_segment(off_t data_blocks)
+{
+    size_t index_size;
+
+    header_size = DATA_BLOCK_SIZE;
+    virtual_size = data_blocks * DATA_BLOCK_SIZE;
+    split_size = virtual_size;
+    max_files = 1;
+    offset_block_size = data_blocks * (off_t)sizeof(off_t);
+    degraded_readonly = 0;
+    index_dirty_lo[0] = 0;
+    index_dirty_hi[0] = 0;
+    hook_pwrite = pwrite;
+    hook_fdatasync = fdatasync;
+
+    index_size = header_size + offset_block_size;
+    indexes[0] = calloc(1, index_size);
+    files[0] = tmpfile();
+    if (indexes[0] == NULL || files[0] == NULL) return -1;
+    if (ftruncate(fileno(files[0]), index_size) != 0) return -1;
+    last_block_offsets[0] = index_size;
+    return 0;
+}
+
+// A failed data write latches degraded, leaves the block as an unreferenced
+// orphan (the allocator does not rewind), and rejects later writes read-only.
+static int test_degraded_latch_and_orphan(void)
+{
+    char block[100];
+    off_t before;
+
+    memset(block, 0x5a, sizeof(block));
+    if (setup_one_segment(4) != 0) { teardown_one_segment(); return 1; }
+    before = last_block_offsets[0];
+    hook_pwrite = failing_pwrite;
+
+    if (dynblk_write(dynblk_path, block, sizeof(block), 0, NULL) >= 0) {
+        fprintf(stderr, "failed data write was reported as success\n");
+        teardown_one_segment();
+        return 1;
+    }
+    if (!degraded_readonly || last_block_offsets[0] == before) {
+        fprintf(stderr, "write failure did not latch degraded or rewound the allocator\n");
+        teardown_one_segment();
+        return 1;
+    }
+    hook_pwrite = pwrite;
+    if (dynblk_write(dynblk_path, block, sizeof(block), 0, NULL) != -EROFS) {
+        fprintf(stderr, "degraded device accepted a new write\n");
+        teardown_one_segment();
+        return 1;
+    }
+    teardown_one_segment();
+    return 0;
+}
+
+// ENOSPC while writing a new data block leaves its index entry unpublished and
+// latches degraded before the write can be acknowledged.
+static int test_data_write_enospc(void)
+{
+    char block[100];
+    off_t mapping = -1;
+
+    memset(block, 0x5a, sizeof(block));
+    if (setup_one_segment(4) != 0) { teardown_one_segment(); return 1; }
+    hook_pwrite = enospc_pwrite;
+
+    if (dynblk_write(dynblk_path, block, sizeof(block), 0, NULL) != -ENOSPC) {
+        fprintf(stderr, "data write failure did not surface ENOSPC\n");
+        teardown_one_segment();
+        return 1;
+    }
+    if (!degraded_readonly || get_data_offset(0, &mapping) != 0 || mapping != 0 ||
+        index_dirty_hi[0] != 0) {
+        fprintf(stderr, "ENOSPC published an index entry or did not latch degraded\n");
+        teardown_one_segment();
+        return 1;
+    }
+    teardown_one_segment();
+    return 0;
+}
+
+// A sub-block write stores a full zero-initialized 4 KiB block (no stale tail),
+// and the index entry becomes durable on disk only at the fsync barrier, never
+// before its data.
+static int test_full_block_and_deferred_index(void)
+{
+    char in[10];
+    char out[DATA_BLOCK_SIZE];
+    off_t mapped = 0;
+    off_t disk_entry = 0;
+
+    memset(in, 0xab, sizeof(in));
+    if (setup_one_segment(4) != 0) { teardown_one_segment(); return 1; }
+
+    if (dynblk_write(dynblk_path, in, sizeof(in), 0, NULL) != (int)sizeof(in)) {
+        fprintf(stderr, "sub-block write did not report its length\n");
+        teardown_one_segment();
+        return 1;
+    }
+    if (get_data_offset(0, &mapped) != 0 || mapped == 0) {
+        fprintf(stderr, "new block was not published in memory\n");
+        teardown_one_segment();
+        return 1;
+    }
+    // Full block on disk: first 10 bytes user data, remainder zero-filled.
+    if (pread(fileno(files[0]), out, DATA_BLOCK_SIZE, mapped) != DATA_BLOCK_SIZE) {
+        teardown_one_segment();
+        return 1;
+    }
+    for (int i = 0; i < 10; i++) if ((unsigned char)out[i] != 0xab) {
+        fprintf(stderr, "user bytes were not stored\n");
+        teardown_one_segment();
+        return 1;
+    }
+    for (int i = 10; i < DATA_BLOCK_SIZE; i++) if (out[i] != 0) {
+        fprintf(stderr, "stale tail exposed in a new block\n");
+        teardown_one_segment();
+        return 1;
+    }
+    // Before fsync the durable index entry on disk is still zero.
+    if (pread(fileno(files[0]), &disk_entry, sizeof(disk_entry), header_size) != sizeof(disk_entry) ||
+        disk_entry != 0) {
+        fprintf(stderr, "index was published to disk before the fsync barrier\n");
+        teardown_one_segment();
+        return 1;
+    }
+    if (dynblk_fsync(dynblk_path, 1, NULL) != 0) {
+        fprintf(stderr, "fsync barrier failed\n");
+        teardown_one_segment();
+        return 1;
+    }
+    // After fsync the durable index entry matches the in-memory mapping.
+    if (pread(fileno(files[0]), &disk_entry, sizeof(disk_entry), header_size) != sizeof(disk_entry) ||
+        disk_entry != mapped) {
+        fprintf(stderr, "index was not made durable at the fsync barrier\n");
+        teardown_one_segment();
+        return 1;
+    }
+    teardown_one_segment();
+    return 0;
+}
+
+static int test_retryable_index_write_failure(void)
+{
+    char in[32];
+    off_t mapped = 0;
+    off_t disk_entry = 0;
+
+    memset(in, 0x44, sizeof(in));
+    if (setup_one_segment(4) != 0) { teardown_one_segment(); return 1; }
+    if (dynblk_write(dynblk_path, in, sizeof(in), 0, NULL) != (int)sizeof(in) ||
+        get_data_offset(0, &mapped) != 0 || mapped == 0) {
+        teardown_one_segment();
+        return 1;
+    }
+
+    hook_pwrite = failing_pwrite;
+    if (dynblk_fsync(dynblk_path, 1, NULL) == 0 || index_dirty_hi[0] == 0) {
+        fprintf(stderr, "failed index publication was not retained for retry\n");
+        teardown_one_segment();
+        return 1;
+    }
+    hook_pwrite = pwrite;
+    if (dynblk_fsync(dynblk_path, 1, NULL) != 0 || index_dirty_hi[0] != 0 ||
+        pread(fileno(files[0]), &disk_entry, sizeof(disk_entry), header_size) !=
+            (ssize_t)sizeof(disk_entry) || disk_entry != mapped) {
+        fprintf(stderr, "index publication retry did not commit the mapping\n");
+        teardown_one_segment();
+        return 1;
+    }
+    teardown_one_segment();
+    return 0;
+}
+
+static int test_short_index_write(void)
+{
+    char in[32];
+    off_t mapped = 0;
+    off_t disk_entry = 0;
+
+    memset(in, 0x55, sizeof(in));
+    if (setup_one_segment(4) != 0) { teardown_one_segment(); return 1; }
+    if (dynblk_write(dynblk_path, in, sizeof(in), 0, NULL) != (int)sizeof(in) ||
+        get_data_offset(0, &mapped) != 0 || mapped == 0) {
+        teardown_one_segment();
+        return 1;
+    }
+    short_write_pending = 1;
+    hook_pwrite = short_once_pwrite;
+    if (dynblk_fsync(dynblk_path, 1, NULL) != 0 || short_write_pending ||
+        index_dirty_hi[0] != 0 ||
+        pread(fileno(files[0]), &disk_entry, sizeof(disk_entry), header_size) !=
+            (ssize_t)sizeof(disk_entry) || disk_entry != mapped) {
+        fprintf(stderr, "short index write was not completed\n");
+        teardown_one_segment();
+        return 1;
+    }
+    teardown_one_segment();
+    return 0;
+}
+
+static int test_retryable_index_sync_failure(void)
+{
+    char in[32];
+    off_t mapped = 0;
+    off_t disk_entry = 0;
+
+    memset(in, 0x66, sizeof(in));
+    if (setup_one_segment(4) != 0) { teardown_one_segment(); return 1; }
+    if (dynblk_write(dynblk_path, in, sizeof(in), 0, NULL) != (int)sizeof(in) ||
+        get_data_offset(0, &mapped) != 0 || mapped == 0) {
+        teardown_one_segment();
+        return 1;
+    }
+
+    fail_fdatasync_call = 2;
+    hook_fdatasync = staged_fdatasync;
+    if (dynblk_fsync(dynblk_path, 1, NULL) == 0 || index_dirty_hi[0] == 0) {
+        fprintf(stderr, "failed index sync was not retained for retry\n");
+        teardown_one_segment();
+        return 1;
+    }
+    hook_fdatasync = fdatasync;
+    if (dynblk_fsync(dynblk_path, 1, NULL) != 0 || index_dirty_hi[0] != 0 ||
+        pread(fileno(files[0]), &disk_entry, sizeof(disk_entry), header_size) !=
+            (ssize_t)sizeof(disk_entry) || disk_entry != mapped) {
+        fprintf(stderr, "index sync retry did not commit the mapping\n");
+        teardown_one_segment();
+        return 1;
+    }
+    teardown_one_segment();
+    return 0;
+}
+
+static int test_write_serialization(void)
+{
+    char in[32];
+
+    memset(in, 0x77, sizeof(in));
+    if (setup_one_segment(4) != 0) { teardown_one_segment(); return 1; }
+    hook_pwrite = lock_checking_pwrite;
+    if (dynblk_write(dynblk_path, in, sizeof(in), 0, NULL) != (int)sizeof(in) ||
+        !pwrite_saw_write_lock) {
+        fprintf(stderr, "physical write ran outside the fsync serialization lock\n");
+        teardown_one_segment();
+        return 1;
+    }
+    teardown_one_segment();
+    return 0;
+}
+
+static int test_large_file_ranges(void)
+{
+    virtual_size = (off_t)8 * 1024 * 1024 * 1024;
+
+    if (sizeof(off_t) != 8 || range_exceeds_virtual(0, 4096) ||
+        range_exceeds_virtual(virtual_size - 4096, 4096) ||
+        !range_exceeds_virtual(virtual_size - 1, 2) ||
+        !range_exceeds_virtual(virtual_size + 1, 0)) {
+        fprintf(stderr, "large-file range validation is not 64-bit safe\n");
+        return 1;
+    }
+    return 0;
+}
+
+// A synchronization failure at the barrier latches degraded.
+static int test_fsync_failure_latches_degraded(void)
+{
+    char in[100];
+
+    memset(in, 0x33, sizeof(in));
+    if (setup_one_segment(4) != 0) { teardown_one_segment(); return 1; }
+    if (dynblk_write(dynblk_path, in, sizeof(in), 0, NULL) != (int)sizeof(in)) {
+        teardown_one_segment();
+        return 1;
+    }
+    hook_fdatasync = (int (*)(int))failing_fdatasync;
+    if (dynblk_fsync(dynblk_path, 1, NULL) == 0 || !degraded_readonly) {
+        fprintf(stderr, "fsync failure did not latch degraded\n");
+        teardown_one_segment();
+        return 1;
+    }
+    teardown_one_segment();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -467,6 +830,25 @@ int main(int argc, char **argv)
         return test_safe_storage_open();
     if (strcmp(argv[1], "storage-lock") == 0)
         return test_storage_lock();
+
+    if (strcmp(argv[1], "degraded-latch") == 0)
+        return test_degraded_latch_and_orphan();
+    if (strcmp(argv[1], "data-write-enospc") == 0)
+        return test_data_write_enospc();
+    if (strcmp(argv[1], "full-block-deferred-index") == 0)
+        return test_full_block_and_deferred_index();
+    if (strcmp(argv[1], "retryable-index-write") == 0)
+        return test_retryable_index_write_failure();
+    if (strcmp(argv[1], "short-index-write") == 0)
+        return test_short_index_write();
+    if (strcmp(argv[1], "retryable-index-sync") == 0)
+        return test_retryable_index_sync_failure();
+    if (strcmp(argv[1], "write-serialization") == 0)
+        return test_write_serialization();
+    if (strcmp(argv[1], "large-file-ranges") == 0)
+        return test_large_file_ranges();
+    if (strcmp(argv[1], "fsync-failure-degraded") == 0)
+        return test_fsync_failure_latches_degraded();
 
     fprintf(stderr, "unknown test: %s\n", argv[1]);
     return 2;

@@ -36,7 +36,7 @@
 char *dynblk_path = "/virtual.dat";
 char *storage_file = "";
 char *mount_dir = "";
-char *program_banner = "dynblk 4.5.0 - DynFileFS format 400 compatible storage";
+char *program_banner = "dynblk 4.5.1 - DynFileFS format 400 compatible storage";
 char *format_banner = "DynfilefsFS 4.00 (c) 2023 Tomas M <www.slax.org>";
 char header[DATA_BLOCK_SIZE] = {};
 char empty[DATA_BLOCK_SIZE] = {};
@@ -97,7 +97,7 @@ static int map_index(FILE *file, size_t map_size, char **index)
       errno = EINVAL;
       return -1;
    }
-   mapped = mmap(NULL, map_size, PROT_READ|PROT_WRITE, MAP_SHARED, fileno(file), 0);
+   mapped = mmap(NULL, map_size, PROT_READ|PROT_WRITE, MAP_PRIVATE, fileno(file), 0);
    if (mapped == MAP_FAILED) return -1;
    *index = mapped;
    return 0;
@@ -192,31 +192,144 @@ static int sync_parent_directory(const char *path)
    return result;
 }
 
-pthread_mutex_t dynblk_mutex;
+pthread_mutex_t dynblk_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_rwlock_t index_lock = PTHREAD_RWLOCK_INITIALIZER;
 FILE * mainfile;
 FILE * files[MAX_SPLIT_FILES] = {0};
 char * indexes[MAX_SPLIT_FILES] = {0};
 off_t last_block_offsets[MAX_SPLIT_FILES] = {0};
 
+// Dirty index byte range per segment, published to disk with pwrite at the
+// fsync barrier (never through a writable shared mmap). A hi of 0 means clean,
+// which is also the zero-initialized state, so no explicit reset is required at
+// mount time.
+off_t index_dirty_lo[MAX_SPLIT_FILES];
+off_t index_dirty_hi[MAX_SPLIT_FILES];
+
+// Once an uncertain writeback or publication fails the device
+// latches read-only: reads and retryable sync stay available, new writes are
+// rejected, and the allocator never rewinds to reuse uncertain bytes.
+int degraded_readonly = 0;
+
+// Injectable syscall seams so tests can deterministically force I/O failures.
+static ssize_t (*hook_pwrite)(int, const void *, size_t, off_t) = pwrite;
+static int (*hook_fdatasync)(int) = fdatasync;
+
+static int add_sizes(off_t left, off_t right, off_t *result);
+
+static void mark_index_dirty(int ix, off_t seek)
+{
+   off_t end = seek + (off_t)sizeof(off_t);
+
+   if (index_dirty_hi[ix] == 0)
+   {
+      index_dirty_lo[ix] = seek;
+      index_dirty_hi[ix] = end;
+      return;
+   }
+   if (seek < index_dirty_lo[ix]) index_dirty_lo[ix] = seek;
+   if (end > index_dirty_hi[ix]) index_dirty_hi[ix] = end;
+}
+
+static void index_dirty_reset(int ix)
+{
+   index_dirty_lo[ix] = 0;
+   index_dirty_hi[ix] = 0;
+}
+
+static int pwrite_all(int fd, const void *buffer, size_t size, off_t offset)
+{
+   const char *cursor = buffer;
+   size_t written = 0;
+
+   while (written < size)
+   {
+      off_t current;
+      ssize_t result;
+
+      if (add_sizes(offset, (off_t)written, &current) != 0) return -EFBIG;
+      result = hook_pwrite(fd, cursor + written, size - written, current);
+      if (result < 0)
+      {
+         if (errno == EINTR) continue;
+         return -errno;
+      }
+      if (result == 0) return -EIO;
+      if ((size_t)result > size - written) return -EIO;
+      written += (size_t)result;
+   }
+   return 0;
+}
+
 
 static int dynblk_fsync(const char *path, int isdatasync, struct fuse_file_info *fi)
 {
-   size_t map_size = header_size + offset_block_size;
+   // Crash-ordering is enforced here, not on every write: first make the data
+   // durable, then publish the dirty index range with a checked pwrite, then
+   // make the index durable. A complete data block is therefore always durable
+   // before the index entry that points at it (B4). No per-write fdatasync.
+   pthread_mutex_lock(&dynblk_mutex);
 
    for (int ix = 0; ix < max_files; ix++)
    {
-      int result;
-
-      if (fflush(files[ix]) != 0) return -errno;
-      if (indexes[ix] != NULL && msync(indexes[ix], map_size, MS_SYNC) != 0) return -errno;
-      result = isdatasync ? fdatasync(fileno(files[ix])) : fsync(fileno(files[ix]));
-      if (result != 0) return -errno;
+      if (fflush(files[ix]) != 0)
+      {
+         int err = errno;
+         degraded_readonly = 1;
+         pthread_mutex_unlock(&dynblk_mutex);
+         return -err;
+      }
+      if (hook_fdatasync(fileno(files[ix])) != 0)
+      {
+         int err = errno;
+         degraded_readonly = 1;
+         pthread_mutex_unlock(&dynblk_mutex);
+         return -err;
+      }
    }
+
+   for (int ix = 0; ix < max_files; ix++)
+   {
+      off_t lo, hi;
+
+      pthread_rwlock_rdlock(&index_lock);
+      lo = index_dirty_lo[ix];
+      hi = index_dirty_hi[ix];
+      pthread_rwlock_unlock(&index_lock);
+
+      if (hi == 0 || indexes[ix] == NULL) continue;
+
+      int result = pwrite_all(fileno(files[ix]), indexes[ix] + lo,
+                              (size_t)(hi - lo), lo);
+      if (result != 0)
+      {
+         degraded_readonly = 1;
+         pthread_mutex_unlock(&dynblk_mutex);
+         return result;
+      }
+      if (hook_fdatasync(fileno(files[ix])) != 0)
+      {
+         int err = errno;
+         degraded_readonly = 1;
+         pthread_mutex_unlock(&dynblk_mutex);
+         return -err;
+      }
+      pthread_rwlock_wrlock(&index_lock);
+      index_dirty_reset(ix);
+      pthread_rwlock_unlock(&index_lock);
+   }
+
    if (mainfile != NULL)
    {
-      if (fflush(mainfile) != 0 || fsync(fileno(mainfile)) != 0) return -errno;
+      if (fflush(mainfile) != 0 || fsync(fileno(mainfile)) != 0)
+      {
+         int err = errno;
+         degraded_readonly = 1;
+         pthread_mutex_unlock(&dynblk_mutex);
+         return -err;
+      }
    }
+   pthread_mutex_unlock(&dynblk_mutex);
    return 0;
 }
 
@@ -271,8 +384,6 @@ static int dynblk_open(const char *path, struct fuse_file_info *fi)
 
 // discover real position of data for offset
 //
-static int add_sizes(off_t left, off_t right, off_t *result);
-
 static int validate_data_offset(int ix, off_t target)
 {
    off_t data_start = header_size + offset_block_size;
@@ -325,13 +436,6 @@ static int reserve_data_offset(off_t offset, off_t *data_offset)
    return 0;
 }
 
-static void restore_last_block_offset(int ix, off_t data_offset)
-{
-   pthread_rwlock_wrlock(&index_lock);
-   last_block_offsets[ix] = data_offset;
-   pthread_rwlock_unlock(&index_lock);
-}
-
 static void publish_data_offset(off_t offset, off_t data_offset)
 {
    int ix = offset / split_size;
@@ -339,6 +443,10 @@ static void publish_data_offset(off_t offset, off_t data_offset)
 
    pthread_rwlock_wrlock(&index_lock);
    memcpy(indexes[ix] + seek, &data_offset, sizeof(data_offset));
+   // The mapping is private, so this update is only the in-memory read view.
+   // Record the dirty range; it becomes durable, ordered after its data, when
+   // the fsync barrier writes it with pwrite.
+   mark_index_dirty(ix, seek);
    pthread_rwlock_unlock(&index_lock);
 }
 
@@ -382,6 +490,12 @@ static int validate_index(int ix)
    return 0;
 }
 
+static int range_exceeds_virtual(off_t offset, size_t size)
+{
+   if (offset < 0 || offset > virtual_size) return 1;
+   return (uintmax_t)size > (uintmax_t)(virtual_size - offset);
+}
+
 
 
 static int dynblk_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
@@ -394,7 +508,8 @@ static int dynblk_read(const char *path, char *buf, size_t size, off_t offset, s
 
     if (offset < 0) return -EINVAL;
     if (offset >= virtual_size || size == 0) return 0;
-    if (size > (size_t)(virtual_size - offset)) size = virtual_size - offset;
+    if (range_exceeds_virtual(offset, size))
+       size = (size_t)(virtual_size - offset);
 
     while (tot < size)
     {
@@ -425,7 +540,7 @@ static int dynblk_read(const char *path, char *buf, size_t size, off_t offset, s
 
 static int dynblk_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
 {
-    if (offset < 0 || offset > virtual_size || size > (size_t)(virtual_size - offset)) return -ENOSPC;
+    if (range_exceeds_virtual(offset, size)) return -ENOSPC;
 
     size_t tot = 0;
     off_t data_offset;
@@ -443,6 +558,14 @@ static int dynblk_write(const char *path, const char *buf, size_t size, off_t of
 
        pthread_mutex_lock(&dynblk_mutex);
 
+       // Fsync and every physical write use the same lock, so no admitted
+       // write can race a transition to the degraded read-only state.
+       if (degraded_readonly)
+       {
+          pthread_mutex_unlock(&dynblk_mutex);
+          return -EROFS;
+       }
+
         if (get_data_offset(offset, &data_offset) != 0)
         {
            pthread_mutex_unlock(&dynblk_mutex);
@@ -458,50 +581,56 @@ static int dynblk_write(const char *path, const char *buf, size_t size, off_t of
        {
            if (data_offset == 0)
            {
-              off_t previous_block_offset = last_block_offsets[ix];
-              size_t written = 0;
+              char block[DATA_BLOCK_SIZE];
 
               if (reserve_data_offset(offset, &data_offset) != 0)
               {
                  pthread_mutex_unlock(&dynblk_mutex);
                  return -EFBIG;
               }
-              while (written < wr)
+
+              // Write a full, zero-initialized 4 KiB block with the user bytes
+              // merged in, so a sub-block write can never expose a stale tail.
+              memset(block, 0, DATA_BLOCK_SIZE);
+              memcpy(block + (offset % DATA_BLOCK_SIZE), buf, wr);
+
+              int result = pwrite_all(fileno(files[ix]), block,
+                                      DATA_BLOCK_SIZE, data_offset);
+              if (result != 0)
               {
-                 off_t physical_offset;
-                 if (add_sizes(data_offset, offset % DATA_BLOCK_SIZE, &physical_offset) != 0 ||
-                     add_sizes(physical_offset, written, &physical_offset) != 0)
-                 {
-                     restore_last_block_offset(ix, previous_block_offset);
-                    pthread_mutex_unlock(&dynblk_mutex);
-                    return -EFBIG;
-                 }
-                 len = pwrite(fileno(files[ix]), buf + written, wr - written, physical_offset);
-                 if (len <= 0)
-                 {
-                    int err = len < 0 ? errno : EIO;
-                     restore_last_block_offset(ix, previous_block_offset);
-                    pthread_mutex_unlock(&dynblk_mutex);
-                    return -err;
-                 }
-                 written += len;
+                 // The data write is uncertain: latch degraded and leave the
+                 // block as an unreferenced orphan. The allocator does not
+                 // rewind to reuse these physical bytes.
+                 degraded_readonly = 1;
+                 pthread_mutex_unlock(&dynblk_mutex);
+                 return result;
               }
+              // The data is written; its index entry becomes durable only after
+              // the data does, at the next fsync barrier.
               publish_data_offset(offset, data_offset);
               len = wr;
            }
        }
 
-       pthread_mutex_unlock(&dynblk_mutex);
-
        if (len == 0)
        {
           off_t physical_offset;
           if (add_sizes(data_offset, offset % DATA_BLOCK_SIZE, &physical_offset) != 0)
+          {
+             pthread_mutex_unlock(&dynblk_mutex);
              return -EFBIG;
-          len = pwrite(fileno(files[ix]), buf, wr, physical_offset);
-          if (len < 0) return -errno;
-          if (len == 0) return -EIO;
+          }
+          int result = pwrite_all(fileno(files[ix]), buf, wr, physical_offset);
+          if (result != 0)
+          {
+             degraded_readonly = 1;
+             pthread_mutex_unlock(&dynblk_mutex);
+             return result;
+          }
+          len = wr;
        }
+
+       pthread_mutex_unlock(&dynblk_mutex);
 
        tot += len;
        buf += len;
@@ -968,8 +1097,8 @@ int main(int argc, char *argv[])
               printf("cannot seek to end of storage file %s\n", storage_file_path);
               return 1;
            }
-           last_block_offsets[i] = recover_last_block_offset(
-              ftello(files[i]), header_size + offset_block_size);
+            last_block_offsets[i] = recover_last_block_offset(
+               ftello(files[i]), header_size + offset_block_size);
        }
        else // initialize a new segment
        {
@@ -998,7 +1127,7 @@ int main(int argc, char *argv[])
              return 1;
           }
 
-          last_block_offsets[i] = header_size + offset_block_size;
+           last_block_offsets[i] = header_size + offset_block_size;
            if (fseeko(files[i],last_block_offsets[i] - 1, SEEK_SET) != 0 ||
                fwrite("\0",1,1,files[i]) != 1 || fflush(files[i]) != 0)
            {

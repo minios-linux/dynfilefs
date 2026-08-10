@@ -1,4 +1,4 @@
-AC_INIT([dynblk], [4.5.0])
+AC_INIT([dynblk], [4.5.1])
 AC_PREREQ([2.61])
 AC_CONFIG_HEADERS([config.h])
 AC_PROG_INSTALL

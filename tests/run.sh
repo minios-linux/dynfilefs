@@ -7,6 +7,7 @@ trap 'rm -rf "$BUILD_DIR"' EXIT INT TERM
 mkdir -p "$BUILD_DIR"
 
 ${CC:-cc} -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
+    -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE=1 -D_LARGE_FILES \
     ${TEST_CFLAGS:-} \
     -I"$ROOT/tests" "$ROOT/tests/test_dynblk.c" -pthread \
     -o "$BUILD_DIR/test_dynblk"
@@ -27,4 +28,13 @@ failed=0
 "$BUILD_DIR/test_dynblk" segment-layout || failed=1
 "$BUILD_DIR/test_dynblk" safe-open || failed=1
 "$BUILD_DIR/test_dynblk" storage-lock || failed=1
+"$BUILD_DIR/test_dynblk" degraded-latch || failed=1
+"$BUILD_DIR/test_dynblk" data-write-enospc || failed=1
+"$BUILD_DIR/test_dynblk" full-block-deferred-index || failed=1
+"$BUILD_DIR/test_dynblk" retryable-index-write || failed=1
+"$BUILD_DIR/test_dynblk" short-index-write || failed=1
+"$BUILD_DIR/test_dynblk" retryable-index-sync || failed=1
+"$BUILD_DIR/test_dynblk" write-serialization || failed=1
+"$BUILD_DIR/test_dynblk" large-file-ranges || failed=1
+"$BUILD_DIR/test_dynblk" fsync-failure-degraded || failed=1
 exit "$failed"
