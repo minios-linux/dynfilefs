@@ -1,20 +1,19 @@
-Source: dynblk
+Source: dynfilefs
 Section: utils
 Priority: optional
 Maintainer: crims0n <crims0n@minios.dev>
 Build-Depends: debhelper-compat (= 10), libfuse-dev
 Standards-Version: 4.6.2
-Homepage: https://github.com/minios-linux/dynblk
+Homepage: https://github.com/minios-linux/dynfilefs
 Rules-Requires-Root: no
 
-Package: dynblk
+Package: dynfilefs
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Provides: dynfilefs
-Conflicts: dynfilefs
-Replaces: dynfilefs
+Breaks: dynblk (= 4.5.0-1), dynblk (= 4.5.1-1)
+Replaces: dynblk (= 4.5.0-1), dynblk (= 4.5.1-1)
 Description: open DynFileFS-compatible dynamic block storage through FUSE
- Dynblk is a compatibility-focused DynFileFS fork that exposes format 400
+ DynFileFS is a compatibility-focused DynFileFS fork that exposes format 400
  storage as a virtual block image through FUSE. The image can be opened with a
  loop device and mounted using filesystem tools provided by the operating
- system. Legacy dynfilefs command names are included as aliases.
+ system. The mount.dynfilefs command is included as a mount helper.

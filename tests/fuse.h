@@ -1,5 +1,5 @@
-#ifndef DYNBLK_TEST_FUSE_H
-#define DYNBLK_TEST_FUSE_H
+#ifndef DYNFILEFS_TEST_FUSE_H
+#define DYNFILEFS_TEST_FUSE_H
 
 #include <stdint.h>
 #include <sys/stat.h>

@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: dynblk
-Source: https://github.com/minios-linux/dynblk
+Upstream-Name: dynfilefs
+Source: https://github.com/minios-linux/dynfilefs
 
 Files: *
 Copyright: 2017-2025 Tomas Matejicek <https://github.com/Tomas-M>

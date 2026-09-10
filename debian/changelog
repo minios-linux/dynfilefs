@@ -1,3 +1,14 @@
+dynfilefs (4.5.1-1) unstable; urgency=medium
+
+  * Restore the dynfilefs project, package and command names for the FUSE
+    implementation, keeping the format-400 storage layout unchanged.
+  * Reserve dynblk for the separate kernel device; do not install
+    dynblk command or manual-page aliases.
+  * Replace only the previously published FUSE dynblk packages, allowing
+    the independent kernel implementation to be installed alongside.
+
+ -- crims0n <crims0n@minios.dev>  Thu, 10 Sep 2026 17:49:34 +0300
+
 dynblk (4.5.1-1) unstable; urgency=medium
 
   * Make new-block publication crash-safe by synchronizing complete data blocks

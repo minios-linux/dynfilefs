@@ -1,5 +1,5 @@
-config BR2_PACKAGE_DYNBLK
-	bool "dynblk"
+config BR2_PACKAGE_DYNFILEFS
+	bool "dynfilefs"
 	depends on BR2_STATIC_LIBS
 	depends on BR2_TOOLCHAIN_HAS_THREADS
 	depends on BR2_USE_MMU
@@ -7,4 +7,4 @@ config BR2_PACKAGE_DYNBLK
 	help
 	  DynFileFS format 400 compatible dynamic block storage using FUSE.
 
-	  https://github.com/minios-linux/dynblk
+	  https://github.com/minios-linux/dynfilefs

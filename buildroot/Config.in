@@ -1,1 +1,1 @@
-source "$BR2_EXTERNAL_DYNBLK_PATH/package/dynblk/Config.in"
+source "$BR2_EXTERNAL_DYNFILEFS_PATH/package/dynfilefs/Config.in"

@@ -1,6 +1,6 @@
 /*
   Original author: Tomas M <tomas@slax.org>
-  Dynblk modifications: MiniOS Linux contributors
+  DynFileFS modifications: MiniOS Linux contributors
   SPDX-License-Identifier: GPL-2.0-or-later
 
   Dynamic block storage, provides a large logical device allocated on disk only as needed
@@ -33,10 +33,10 @@
 #define MAX_SPLIT_FILES 9999
 #define DATA_BLOCK_SIZE 4096
 
-char *dynblk_path = "/virtual.dat";
+char *dynfilefs_path = "/virtual.dat";
 char *storage_file = "";
 char *mount_dir = "";
-char *program_banner = "dynblk 4.5.1 - DynFileFS format 400 compatible storage";
+char *program_banner = "dynfilefs 4.5.1 - DynFileFS format 400 compatible storage";
 char *format_banner = "DynfilefsFS 4.00 (c) 2023 Tomas M <www.slax.org>";
 char header[DATA_BLOCK_SIZE] = {};
 char empty[DATA_BLOCK_SIZE] = {};
@@ -192,7 +192,7 @@ static int sync_parent_directory(const char *path)
    return result;
 }
 
-pthread_mutex_t dynblk_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t dynfilefs_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_rwlock_t index_lock = PTHREAD_RWLOCK_INITIALIZER;
 FILE * mainfile;
 FILE * files[MAX_SPLIT_FILES] = {0};
@@ -262,13 +262,13 @@ static int pwrite_all(int fd, const void *buffer, size_t size, off_t offset)
 }
 
 
-static int dynblk_fsync(const char *path, int isdatasync, struct fuse_file_info *fi)
+static int dynfilefs_fsync(const char *path, int isdatasync, struct fuse_file_info *fi)
 {
    // Crash-ordering is enforced here, not on every write: first make the data
    // durable, then publish the dirty index range with a checked pwrite, then
    // make the index durable. A complete data block is therefore always durable
    // before the index entry that points at it (B4). No per-write fdatasync.
-   pthread_mutex_lock(&dynblk_mutex);
+   pthread_mutex_lock(&dynfilefs_mutex);
 
    for (int ix = 0; ix < max_files; ix++)
    {
@@ -276,14 +276,14 @@ static int dynblk_fsync(const char *path, int isdatasync, struct fuse_file_info 
       {
          int err = errno;
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynblk_mutex);
+         pthread_mutex_unlock(&dynfilefs_mutex);
          return -err;
       }
       if (hook_fdatasync(fileno(files[ix])) != 0)
       {
          int err = errno;
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynblk_mutex);
+         pthread_mutex_unlock(&dynfilefs_mutex);
          return -err;
       }
    }
@@ -304,14 +304,14 @@ static int dynblk_fsync(const char *path, int isdatasync, struct fuse_file_info 
       if (result != 0)
       {
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynblk_mutex);
+         pthread_mutex_unlock(&dynfilefs_mutex);
          return result;
       }
       if (hook_fdatasync(fileno(files[ix])) != 0)
       {
          int err = errno;
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynblk_mutex);
+         pthread_mutex_unlock(&dynfilefs_mutex);
          return -err;
       }
       pthread_rwlock_wrlock(&index_lock);
@@ -325,15 +325,15 @@ static int dynblk_fsync(const char *path, int isdatasync, struct fuse_file_info 
       {
          int err = errno;
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynblk_mutex);
+         pthread_mutex_unlock(&dynfilefs_mutex);
          return -err;
       }
    }
-   pthread_mutex_unlock(&dynblk_mutex);
+   pthread_mutex_unlock(&dynfilefs_mutex);
    return 0;
 }
 
-static int dynblk_flush(const char *path, struct fuse_file_info *fi)
+static int dynfilefs_flush(const char *path, struct fuse_file_info *fi)
 {
    for (int ix = 0; ix < max_files; ix++)
       if (fflush(files[ix]) != 0) return -errno;
@@ -341,7 +341,7 @@ static int dynblk_flush(const char *path, struct fuse_file_info *fi)
 }
 
 
-static int dynblk_getattr(const char *path, struct stat *stbuf)
+static int dynfilefs_getattr(const char *path, struct stat *stbuf)
 {
 	int res = 0;
 
@@ -349,7 +349,7 @@ static int dynblk_getattr(const char *path, struct stat *stbuf)
 	if (strcmp(path, "/") == 0) {
 		stbuf->st_mode = S_IFDIR | 0755;
 		stbuf->st_nlink = 2;
-	} else if (strcmp(path, dynblk_path) == 0) {
+	} else if (strcmp(path, dynfilefs_path) == 0) {
 		stbuf->st_mode = S_IFREG | 0644;
 		stbuf->st_nlink = 1;
 		stbuf->st_size = virtual_size;
@@ -359,22 +359,22 @@ static int dynblk_getattr(const char *path, struct stat *stbuf)
 	return res;
 }
 
-static int dynblk_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t offset, struct fuse_file_info *fi)
+static int dynfilefs_readdir(const char *path, void *buf, fuse_fill_dir_t filler, off_t offset, struct fuse_file_info *fi)
 {
 	if (strcmp(path, "/") != 0)
 		return -ENOENT;
 
 	if (offset <= 0 && filler(buf, ".", NULL, 1) != 0) return 0;
 	if (offset <= 1 && filler(buf, "..", NULL, 2) != 0) return 0;
-	if (offset <= 2) filler(buf, dynblk_path + 1, NULL, 3);
+	if (offset <= 2) filler(buf, dynfilefs_path + 1, NULL, 3);
 
 	return 0;
 }
 
 
-static int dynblk_open(const char *path, struct fuse_file_info *fi)
+static int dynfilefs_open(const char *path, struct fuse_file_info *fi)
 {
-	if (strcmp(path, dynblk_path) != 0)
+	if (strcmp(path, dynfilefs_path) != 0)
 		return -ENOENT;
 
 	return 0;
@@ -498,7 +498,7 @@ static int range_exceeds_virtual(off_t offset, size_t size)
 
 
 
-static int dynblk_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
+static int dynfilefs_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
 {
     size_t tot = 0;
     off_t data_offset;
@@ -538,7 +538,7 @@ static int dynblk_read(const char *path, char *buf, size_t size, off_t offset, s
 }
 
 
-static int dynblk_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
+static int dynfilefs_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
 {
     if (range_exceeds_virtual(offset, size)) return -ENOSPC;
 
@@ -556,19 +556,19 @@ static int dynblk_write(const char *path, const char *buf, size_t size, off_t of
        if (tot + wr > size) wr = size - tot;
        len=0;
 
-       pthread_mutex_lock(&dynblk_mutex);
+       pthread_mutex_lock(&dynfilefs_mutex);
 
        // Fsync and every physical write use the same lock, so no admitted
        // write can race a transition to the degraded read-only state.
        if (degraded_readonly)
        {
-          pthread_mutex_unlock(&dynblk_mutex);
+          pthread_mutex_unlock(&dynfilefs_mutex);
           return -EROFS;
        }
 
         if (get_data_offset(offset, &data_offset) != 0)
         {
-           pthread_mutex_unlock(&dynblk_mutex);
+           pthread_mutex_unlock(&dynfilefs_mutex);
            return -EIO;
         }
 
@@ -585,7 +585,7 @@ static int dynblk_write(const char *path, const char *buf, size_t size, off_t of
 
               if (reserve_data_offset(offset, &data_offset) != 0)
               {
-                 pthread_mutex_unlock(&dynblk_mutex);
+                 pthread_mutex_unlock(&dynfilefs_mutex);
                  return -EFBIG;
               }
 
@@ -602,7 +602,7 @@ static int dynblk_write(const char *path, const char *buf, size_t size, off_t of
                  // block as an unreferenced orphan. The allocator does not
                  // rewind to reuse these physical bytes.
                  degraded_readonly = 1;
-                 pthread_mutex_unlock(&dynblk_mutex);
+                 pthread_mutex_unlock(&dynfilefs_mutex);
                  return result;
               }
               // The data is written; its index entry becomes durable only after
@@ -617,20 +617,20 @@ static int dynblk_write(const char *path, const char *buf, size_t size, off_t of
           off_t physical_offset;
           if (add_sizes(data_offset, offset % DATA_BLOCK_SIZE, &physical_offset) != 0)
           {
-             pthread_mutex_unlock(&dynblk_mutex);
+             pthread_mutex_unlock(&dynfilefs_mutex);
              return -EFBIG;
           }
           int result = pwrite_all(fileno(files[ix]), buf, wr, physical_offset);
           if (result != 0)
           {
              degraded_readonly = 1;
-             pthread_mutex_unlock(&dynblk_mutex);
+             pthread_mutex_unlock(&dynfilefs_mutex);
              return result;
           }
           len = wr;
        }
 
-       pthread_mutex_unlock(&dynblk_mutex);
+       pthread_mutex_unlock(&dynfilefs_mutex);
 
        tot += len;
        buf += len;
@@ -640,11 +640,11 @@ static int dynblk_write(const char *path, const char *buf, size_t size, off_t of
     return tot;
 }
 
-static void dynblk_destroy(void *fi)
+static void dynfilefs_destroy(void *fi)
 {
    size_t map_size = header_size + offset_block_size;
 
-   dynblk_fsync(dynblk_path, 0, NULL);
+   dynfilefs_fsync(dynfilefs_path, 0, NULL);
    for (int ix = 0; ix < max_files; ix++)
    {
       if (indexes[ix] != NULL)
@@ -667,41 +667,41 @@ static void dynblk_destroy(void *fi)
    fuse_options = NULL;
 }
 
-static int dynblk_release(const char *path, struct fuse_file_info *fi)
+static int dynfilefs_release(const char *path, struct fuse_file_info *fi)
 {
-   return dynblk_flush(path, fi);
+   return dynfilefs_flush(path, fi);
 }
 
-static int dynblk_truncate(const char *path, off_t size)
+static int dynfilefs_truncate(const char *path, off_t size)
 {
    if (size != virtual_size) return -EOPNOTSUPP;
-   return dynblk_flush(path, NULL);
+   return dynfilefs_flush(path, NULL);
 }
 
-static int dynblk_chmod(const char *path, mode_t mode)
+static int dynfilefs_chmod(const char *path, mode_t mode)
 {
    return 0;
 }
 
-static int dynblk_chown(const char *path, uid_t uid, gid_t gid)
+static int dynfilefs_chown(const char *path, uid_t uid, gid_t gid)
 {
    return 0;
 }
 
 
-static struct fuse_operations dynblk_oper = {
-	.getattr	= dynblk_getattr,
-	.readdir	= dynblk_readdir,
-	.open		= dynblk_open,
-	.read		= dynblk_read,
-	.write		= dynblk_write,
-	.fsync		= dynblk_fsync,
-	.flush		= dynblk_flush,
-	.release	= dynblk_release,
-	.destroy	= dynblk_destroy,
-	.truncate	= dynblk_truncate,
-	.chmod		= dynblk_chmod,
-	.chown		= dynblk_chown,
+static struct fuse_operations dynfilefs_oper = {
+	.getattr	= dynfilefs_getattr,
+	.readdir	= dynfilefs_readdir,
+	.open		= dynfilefs_open,
+	.read		= dynfilefs_read,
+	.write		= dynfilefs_write,
+	.fsync		= dynfilefs_fsync,
+	.flush		= dynfilefs_flush,
+	.release	= dynfilefs_release,
+	.destroy	= dynfilefs_destroy,
+	.truncate	= dynfilefs_truncate,
+	.chmod		= dynfilefs_chmod,
+	.chown		= dynfilefs_chown,
 };
 
 static void usage(char * cmd)
@@ -759,7 +759,7 @@ static void usage(char * cmd)
        printf("\n");
        printf("Example usage:\n");
        printf("\n");
-       printf("  # %s -f /var/lib/dynblk/changes.dat -s 1024 -m /mnt/dynblk\n", cmd);
+       printf("  # %s -f /var/lib/dynfilefs/changes.dat -s 1024 -m /mnt/dynfilefs\n", cmd);
        printf("  # mke2fs -F /mnt/virtual.dat\n");
        printf("  # mount -o loop /mnt/virtual.dat /mnt\n");
        printf("\n");
@@ -1173,7 +1173,7 @@ int main(int argc, char *argv[])
        printf("cannot update storage timestamps: %s\n", strerror(errno));
        return 1;
     }
-    if (dynblk_fsync(dynblk_path, 0, NULL) != 0)
+    if (dynfilefs_fsync(dynfilefs_path, 0, NULL) != 0)
     {
        printf("cannot synchronize storage files: %s\n", strerror(errno));
        return 1;
@@ -1186,10 +1186,10 @@ int main(int argc, char *argv[])
 
     // The following line ensures that the process is not killed by systemd
     // on shutdown, it is necessary to keep process running if root filesystem
-    // is mounted using dynblk. Proper end of the process is umount, not kill.
+    // is mounted using dynfilefs. Proper end of the process is umount, not kill.
     argv[0][0] = '@';
 
-    // Pass frontend options through while consuming dynblk-specific options.
+    // Pass frontend options through while consuming dynfilefs-specific options.
     char *fuse_argv[6] = {argv[0], mount_dir, NULL, NULL, NULL, NULL};
     int fuse_argc = 2;
 
@@ -1204,5 +1204,5 @@ int main(int argc, char *argv[])
        fuse_argv[fuse_argc++] = "-d";
     }
 
-    return fuse_main(fuse_argc, fuse_argv, &dynblk_oper, NULL);
+    return fuse_main(fuse_argc, fuse_argv, &dynfilefs_oper, NULL);
 }

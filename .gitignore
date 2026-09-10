@@ -1,9 +1,9 @@
-/.deps/dynblk.Po
+/.deps/dynfilefs.Po
 /autom4te.cache/
 /debian/.debhelper/
 /debian/autoreconf.*
 /debian/debhelper-build-stamp
-/debian/dynblk/
+/debian/dynfilefs/
 /debian/files
 /debian/*.substvars
 /deb-root/
@@ -15,9 +15,9 @@ config.h.in~
 config.log
 config.status
 configure~
-/dynblk
-/dynblk.o
-/dynblk-*.tar.*
+/dynfilefs
+/dynfilefs.o
+/dynfilefs-*.tar.*
 /static/
 stamp-h1
 aclocal.m4

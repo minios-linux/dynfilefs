@@ -1,1 +1,1 @@
-include $(sort $(wildcard $(BR2_EXTERNAL_DYNBLK_PATH)/package/*/*.mk))
+include $(sort $(wildcard $(BR2_EXTERNAL_DYNFILEFS_PATH)/package/*/*.mk))

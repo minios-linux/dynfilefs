@@ -1,11 +1,11 @@
-.TH DYNBLK 8 "August 2026" "dynblk 4.5.1" "System Administration"
+.TH DYNFILEFS 8 "August 2026" "dynfilefs 4.5.1" "System Administration"
 .SH NAME
-dynblk \- open DynFileFS dynamic block storage through FUSE
+dynfilefs \- open DynFileFS dynamic block storage through FUSE
 .SH SYNOPSIS
-.B dynblk
+.B dynfilefs
 \-f storage_file \-m mount_dir [ \-s size_MB ] [ \-p split_size_MB ] [ \-d ]
 .SH DESCRIPTION
-.B dynblk
+.B dynfilefs
 provides a dynamically allocated virtual block image through FUSE. Changes to
 the virtual image are stored in DynFileFS format 400 storage files.
 .SH OPTIONS
@@ -30,15 +30,14 @@ created when size_MB is greater than split_size_MB.
 Run in the foreground and enable debug output.
 .SH EXAMPLE
 .nf
-dynblk -f /var/lib/dynblk/changes.dat -s 1024 -m /mnt/dynblk
-mount -o loop /mnt/dynblk/virtual.dat /mnt/image
+dynfilefs -f /var/lib/dynfilefs/changes.dat -s 1024 -m /mnt/dynfilefs
+mount -o loop /mnt/dynfilefs/virtual.dat /mnt/image
 .fi
 .SH COMPATIBILITY
-The
-.B dynfilefs
-command name is provided as an alias. Existing valid DynFileFS format 400
-storage remains compatible with DynFileFS 4.04.
+Existing valid DynFileFS format 400 storage remains compatible with
+DynFileFS 4.04. The unrelated dynblk kernel device uses a different format;
+this package does not install a dynblk command alias.
 .SH AUTHOR
 Tomas Matejicek
 .SH HOMEPAGE
-https://github.com/minios-linux/dynblk
+https://github.com/minios-linux/dynfilefs

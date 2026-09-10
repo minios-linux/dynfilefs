@@ -1,7 +1,7 @@
 From: MiniOS Linux <build@minios.dev>
 Subject: [PATCH] libfuse: enable static builds
 
-Dynblk is shipped in an initramfs as a static musl executable. Buildroot's
+DynFileFS is shipped in an initramfs as a static musl executable. Buildroot's
 libfuse2 package disables static configurations and assumes a shared library
 during target installation even though libfuse2 itself produces libfuse.a.
 
