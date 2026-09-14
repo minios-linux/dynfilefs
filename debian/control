@@ -10,8 +10,6 @@ Rules-Requires-Root: no
 Package: dynfilefs
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends}
-Breaks: dynblk (= 4.5.0-1), dynblk (= 4.5.1-1)
-Replaces: dynblk (= 4.5.0-1), dynblk (= 4.5.1-1)
 Description: open DynFileFS-compatible dynamic block storage through FUSE
  DynFileFS is a compatibility-focused DynFileFS fork that exposes format 400
  storage as a virtual block image through FUSE. The image can be opened with a
