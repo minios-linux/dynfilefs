@@ -5,6 +5,7 @@ ROOT=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 BUILD_DIR=${TMPDIR:-/tmp}/dynfilefs-tests-$$
 trap 'rm -rf "$BUILD_DIR"' EXIT INT TERM
 mkdir -p "$BUILD_DIR"
+sh "$ROOT/tests/metadata.sh"
 
 ${CC:-cc} -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
     -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE=1 -D_LARGE_FILES \
@@ -13,28 +14,22 @@ ${CC:-cc} -std=gnu11 -Wall -Wextra -Wno-unused-parameter \
     -o "$BUILD_DIR/test_dynfilefs"
 
 failed=0
-"$BUILD_DIR/test_dynfilefs" mount-options || failed=1
-"$BUILD_DIR/test_dynfilefs" size-parsing || failed=1
-"$BUILD_DIR/test_dynfilefs" read-at-eof || failed=1
-"$BUILD_DIR/test_dynfilefs" failed-write || failed=1
-"$BUILD_DIR/test_dynfilefs" metadata-io || failed=1
-"$BUILD_DIR/test_dynfilefs" index-mapping || failed=1
-"$BUILD_DIR/test_dynfilefs" index-validation || failed=1
-"$BUILD_DIR/test_dynfilefs" duplicate-index || failed=1
-"$BUILD_DIR/test_dynfilefs" allocator-recovery || failed=1
-"$BUILD_DIR/test_dynfilefs" fsync-barrier || failed=1
-"$BUILD_DIR/test_dynfilefs" truncate-semantics || failed=1
-"$BUILD_DIR/test_dynfilefs" fuse-metadata || failed=1
-"$BUILD_DIR/test_dynfilefs" segment-layout || failed=1
-"$BUILD_DIR/test_dynfilefs" safe-open || failed=1
-"$BUILD_DIR/test_dynfilefs" storage-lock || failed=1
-"$BUILD_DIR/test_dynfilefs" degraded-latch || failed=1
-"$BUILD_DIR/test_dynfilefs" data-write-enospc || failed=1
-"$BUILD_DIR/test_dynfilefs" full-block-deferred-index || failed=1
-"$BUILD_DIR/test_dynfilefs" retryable-index-write || failed=1
-"$BUILD_DIR/test_dynfilefs" short-index-write || failed=1
-"$BUILD_DIR/test_dynfilefs" retryable-index-sync || failed=1
-"$BUILD_DIR/test_dynfilefs" write-serialization || failed=1
-"$BUILD_DIR/test_dynfilefs" large-file-ranges || failed=1
-"$BUILD_DIR/test_dynfilefs" fsync-failure-degraded || failed=1
-exit "$failed"
+count=0
+for test in discard-reuse discard-barriers discard-partial-segments compact \
+    compact-failure reclaim-model mount-options size-parsing read-at-eof \
+    failed-write metadata-io index-mapping index-validation duplicate-index \
+    allocator-recovery fsync-barrier truncate-semantics fuse-metadata \
+    segment-layout safe-open storage-lock degraded-latch data-write-enospc \
+    full-block-deferred-index retryable-index-write short-index-write \
+    retryable-index-sync write-serialization large-file-ranges fsync-failure-degraded
+do
+    count=$((count + 1))
+    if "$BUILD_DIR/test_dynfilefs" "$test"; then
+        printf 'PASS %s\n' "$test"
+    else
+        printf 'FAIL %s\n' "$test"
+        failed=$((failed + 1))
+    fi
+done
+printf '%s storage tests, %s failed; metadata test passed\n' "$count" "$failed"
+test "$failed" -eq 0

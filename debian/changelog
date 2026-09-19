@@ -1,3 +1,16 @@
+dynfilefs (4.6.0-1) unstable; urgency=medium
+
+  * Add format-400-compatible discard, physical block reuse, hole punching,
+    and free-tail truncation through FUSE.
+  * Add explicit online reclaim and compaction commands with optional scanning
+    for all-zero blocks. Preserve data/index durability ordering and serialize
+    reads with block relocation and reuse.
+  * Test discard, compaction, error recovery, format compatibility, and real
+    FUSE/loop storage reclamation; document the new commands.
+  * Require FUSE 2.9 for the fallocate callback used by loop discard.
+
+ -- crims0n <crims0n@minios.dev>  Sat, 19 Sep 2026 20:27:49 +0300
+
 dynfilefs (4.5.1-2) unstable; urgency=medium
 
   * Remove obsolete Breaks/Replaces relationships with dynblk so the FUSE

@@ -1,9 +1,15 @@
-.TH DYNFILEFS 8 "August 2026" "dynfilefs 4.5.1" "System Administration"
+.TH DYNFILEFS 8 "September 2026" "dynfilefs 4.6.0" "System Administration"
 .SH NAME
 dynfilefs \- open DynFileFS dynamic block storage through FUSE
 .SH SYNOPSIS
 .B dynfilefs
 \-f storage_file \-m mount_dir [ \-s size_MB ] [ \-p split_size_MB ] [ \-d ]
+.br
+.B dynfilefs
+\-\-reclaim mount_dir/virtual.dat [ \-\-scan-zeroes ]
+.br
+.B dynfilefs
+\-\-compact mount_dir/virtual.dat [ \-\-scan-zeroes ]
 .SH DESCRIPTION
 .B dynfilefs
 provides a dynamically allocated virtual block image through FUSE. Changes to
@@ -28,10 +34,35 @@ created when size_MB is greater than split_size_MB.
 .TP
 .B \-d
 Run in the foreground and enable debug output.
+.TP
+.B --reclaim mount_dir/virtual.dat
+Reclaim unreferenced physical storage through the running FUSE daemon.
+Punch holes where supported and truncate free segment tails. Never move live
+blocks. Requires a writable descriptor and a daemon supporting reclaim.
+.TP
+.B --compact mount_dir/virtual.dat
+Explicitly move live blocks into earlier free slots within their segment,
+then reclaim old locations. Useful on FAT/exFAT where punching is unavailable.
+The inner filesystem can remain mounted. One pass may leave gaps; completed
+steps remain in place if the command is interrupted.
+.TP
+.B --scan-zeroes
+With --reclaim or --compact, also read mapped blocks and unmap all-zero blocks.
+Does not infer which blocks the inner filesystem has freed.
+.SH DISCARD
+Use fstrim on the inner filesystem to report unused blocks through loop and
+FUSE. Complete 4-KiB blocks are unmapped; partial ranges are zeroed. Physical
+slots are reusable only after the removed mappings have been synchronized.
+Unsupported hole punching falls back to internal reuse and tail truncation;
+only an explicit --compact moves live data. Logical image size never shrinks.
+Measure actual backing storage savings with du on the storage segments.
 .SH EXAMPLE
 .nf
 dynfilefs -f /var/lib/dynfilefs/changes.dat -s 1024 -m /mnt/dynfilefs
 mount -o loop /mnt/dynfilefs/virtual.dat /mnt/image
+fstrim /mnt/image
+dynfilefs --reclaim /mnt/dynfilefs/virtual.dat
+dynfilefs --compact /mnt/dynfilefs/virtual.dat
 .fi
 .SH COMPATIBILITY
 Existing valid DynFileFS format 400 storage remains compatible with

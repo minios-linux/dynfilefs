@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-DYNFILEFS_VERSION = 4.5.1
+DYNFILEFS_VERSION = 4.6.0
 DYNFILEFS_SITE = $(BR2_EXTERNAL_DYNFILEFS_PATH)/..
 DYNFILEFS_SITE_METHOD = local
 DYNFILEFS_LICENSE = GPL-2.0+

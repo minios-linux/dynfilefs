@@ -12,7 +12,7 @@
 
 #define _ATFILE_SOURCE 1
 #define _GNU_SOURCE 1
-#define FUSE_USE_VERSION 26
+#define FUSE_USE_VERSION 29
 
 #include <fuse.h>
 #include <stdio.h>
@@ -29,6 +29,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <sys/file.h>
+#include <linux/falloc.h>
+#include <sys/ioctl.h>
 
 #define MAX_SPLIT_FILES 9999
 #define DATA_BLOCK_SIZE 4096
@@ -36,7 +38,7 @@
 char *dynfilefs_path = "/virtual.dat";
 char *storage_file = "";
 char *mount_dir = "";
-char *program_banner = "dynfilefs 4.5.1 - DynFileFS format 400 compatible storage";
+char *program_banner = "dynfilefs 4.6.0 - DynFileFS format 400 compatible storage";
 char *format_banner = "DynfilefsFS 4.00 (c) 2023 Tomas M <www.slax.org>";
 char header[DATA_BLOCK_SIZE] = {};
 char empty[DATA_BLOCK_SIZE] = {};
@@ -199,6 +201,21 @@ FILE * files[MAX_SPLIT_FILES] = {0};
 char * indexes[MAX_SPLIT_FILES] = {0};
 off_t last_block_offsets[MAX_SPLIT_FILES] = {0};
 
+// Reconstructed from format-400 mappings, never stored on disk. Slot zero is
+// the format's reserved gap before the first payload. Retired slots cannot be
+// reused until the index barrier has completed.
+enum { SLOT_FREE, SLOT_USED, SLOT_RETIRED };
+struct allocation_map {
+   unsigned char *slots;
+   size_t capacity;
+   size_t hint;
+   size_t retired_lo;
+   size_t retired_hi;
+   int pending;
+   int no_punch;
+};
+static struct allocation_map allocations[MAX_SPLIT_FILES];
+
 // Dirty index byte range per segment, published to disk with pwrite at the
 // fsync barrier (never through a writable shared mmap). A hi of 0 means clean,
 // which is also the zero-initialized state, so no explicit reset is required at
@@ -214,8 +231,69 @@ int degraded_readonly = 0;
 // Injectable syscall seams so tests can deterministically force I/O failures.
 static ssize_t (*hook_pwrite)(int, const void *, size_t, off_t) = pwrite;
 static int (*hook_fdatasync)(int) = fdatasync;
+static int (*hook_fallocate)(int, int, off_t, off_t) = fallocate;
+static int (*hook_ftruncate)(int, off_t) = ftruncate;
 
 static int add_sizes(off_t left, off_t right, off_t *result);
+static int reclaim_retired(int ix);
+
+// Caller holds dynfilefs_mutex. Reconstruct lazily, including holes left by
+// earlier mounts, without scanning payloads or introducing sidecar metadata.
+static int allocation_prepare(int ix, size_t needed)
+{
+   struct allocation_map *map = &allocations[ix];
+   off_t base = header_size + offset_block_size;
+   if (last_block_offsets[ix] < base) return -EIO;
+   uintmax_t physical_slots = (last_block_offsets[ix] - base) / DATA_BLOCK_SIZE;
+   if (physical_slots > SIZE_MAX - 2) return -EFBIG;
+   size_t count = (size_t)physical_slots + 1;
+   bool initialize = map->slots == NULL;
+
+   if (needed < count) needed = count;
+   if (needed > map->capacity)
+   {
+      size_t capacity = needed;
+      if (capacity < 256) capacity = 256;
+      if (map->capacity <= SIZE_MAX / 2 && capacity < map->capacity * 2)
+         capacity = map->capacity * 2;
+      unsigned char *slots = realloc(map->slots, capacity);
+      if (slots == NULL) return -ENOMEM;
+      memset(slots + map->capacity, SLOT_FREE, capacity - map->capacity);
+      map->slots = slots;
+      map->capacity = capacity;
+   }
+   if (initialize)
+   {
+      map->slots[0] = SLOT_USED;
+      map->hint = 1;
+      for (off_t seek = header_size; seek < base; seek += sizeof(off_t))
+      {
+         off_t target;
+         memcpy(&target, indexes[ix] + seek, sizeof(target));
+         if (target != 0)
+         {
+            if (target <= base || target > last_block_offsets[ix] ||
+                (target - base) % DATA_BLOCK_SIZE != 0)
+            {
+               free(map->slots);
+               memset(map, 0, sizeof(*map));
+               return -EIO;
+            }
+            map->slots[(target - base) / DATA_BLOCK_SIZE] = SLOT_USED;
+         }
+      }
+   }
+   return 0;
+}
+
+static void retire_slot(int ix, size_t slot)
+{
+   struct allocation_map *map = &allocations[ix];
+   map->slots[slot] = SLOT_RETIRED;
+   if (!map->pending || slot < map->retired_lo) map->retired_lo = slot;
+   if (!map->pending || slot > map->retired_hi) map->retired_hi = slot;
+   map->pending = 1;
+}
 
 static void mark_index_dirty(int ix, off_t seek)
 {
@@ -262,28 +340,24 @@ static int pwrite_all(int fd, const void *buffer, size_t size, off_t offset)
 }
 
 
-static int dynfilefs_fsync(const char *path, int isdatasync, struct fuse_file_info *fi)
+static int sync_locked(void)
 {
    // Crash-ordering is enforced here, not on every write: first make the data
    // durable, then publish the dirty index range with a checked pwrite, then
    // make the index durable. A complete data block is therefore always durable
    // before the index entry that points at it (B4). No per-write fdatasync.
-   pthread_mutex_lock(&dynfilefs_mutex);
-
    for (int ix = 0; ix < max_files; ix++)
    {
       if (fflush(files[ix]) != 0)
       {
          int err = errno;
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynfilefs_mutex);
          return -err;
       }
       if (hook_fdatasync(fileno(files[ix])) != 0)
       {
          int err = errno;
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynfilefs_mutex);
          return -err;
       }
    }
@@ -304,14 +378,12 @@ static int dynfilefs_fsync(const char *path, int isdatasync, struct fuse_file_in
       if (result != 0)
       {
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynfilefs_mutex);
          return result;
       }
       if (hook_fdatasync(fileno(files[ix])) != 0)
       {
          int err = errno;
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynfilefs_mutex);
          return -err;
       }
       pthread_rwlock_wrlock(&index_lock);
@@ -325,11 +397,67 @@ static int dynfilefs_fsync(const char *path, int isdatasync, struct fuse_file_in
       {
          int err = errno;
          degraded_readonly = 1;
-         pthread_mutex_unlock(&dynfilefs_mutex);
          return -err;
       }
    }
+   for (int ix = 0; ix < max_files; ix++)
+   {
+      int result = reclaim_retired(ix);
+      if (result != 0)
+      {
+         degraded_readonly = 1;
+         return result;
+      }
+   }
+   return 0;
+}
+
+static int dynfilefs_fsync(const char *path, int isdatasync, struct fuse_file_info *fi)
+{
+   pthread_mutex_lock(&dynfilefs_mutex);
+   int result = sync_locked();
    pthread_mutex_unlock(&dynfilefs_mutex);
+   return result;
+}
+
+// Only called after ALL dirty mappings have passed their durability barrier.
+static int reclaim_retired(int ix)
+{
+   struct allocation_map *map = &allocations[ix];
+   off_t base = header_size + offset_block_size;
+   size_t last = (last_block_offsets[ix] - base) / DATA_BLOCK_SIZE;
+   size_t live = last;
+   int fd = fileno(files[ix]);
+
+   if (!map->pending) return 0;
+   while (live > 0 && map->slots[live] != SLOT_USED) live--;
+   for (size_t slot = map->retired_lo; slot <= live && slot <= map->retired_hi; slot++)
+   {
+      if (map->slots[slot] != SLOT_RETIRED || map->no_punch) continue;
+      size_t start = slot;
+      while (slot < live && map->slots[slot + 1] == SLOT_RETIRED) slot++;
+      if (hook_fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                         base + (off_t)start * DATA_BLOCK_SIZE,
+                         (off_t)(slot - start + 1) * DATA_BLOCK_SIZE) != 0)
+      {
+         if (errno == EOPNOTSUPP || errno == ENOSYS || errno == EINVAL)
+            map->no_punch = 1;
+         else return -errno;
+      }
+   }
+   if (live < last)
+   {
+      // Preserve the header/index and the historical reserved first slot.
+      off_t end = live ? base + (off_t)(live + 1) * DATA_BLOCK_SIZE : base;
+      if (hook_ftruncate(fd, end) != 0) return -errno;
+   }
+   if (hook_fdatasync(fd) != 0) return -errno;
+   for (size_t slot = map->retired_lo; slot <= map->retired_hi; slot++)
+      if (map->slots[slot] == SLOT_RETIRED) map->slots[slot] = SLOT_FREE;
+   last_block_offsets[ix] = base + (off_t)live * DATA_BLOCK_SIZE;
+   if (map->hint > map->retired_lo) map->hint = map->retired_lo;
+   if (map->hint > live + 1) map->hint = live + 1;
+   map->pending = 0;
    return 0;
 }
 
@@ -376,6 +504,9 @@ static int dynfilefs_open(const char *path, struct fuse_file_info *fi)
 {
 	if (strcmp(path, dynfilefs_path) != 0)
 		return -ENOENT;
+	// FUSE2 does not populate fi->flags for ioctl; retain the access mode in
+	// the handle so a read-only descriptor cannot request reclamation.
+	fi->fh = (fi->flags & O_ACCMODE) + 1;
 
 	return 0;
 }
@@ -424,6 +555,22 @@ static int get_data_offset(off_t offset, off_t *target)
 static int reserve_data_offset(off_t offset, off_t *data_offset)
 {
    int ix = offset / split_size;
+   off_t base = header_size + offset_block_size;
+   int result = allocation_prepare(ix, 0);
+   if (result != 0) return result;
+   size_t last = (last_block_offsets[ix] - base) / DATA_BLOCK_SIZE;
+   result = allocation_prepare(ix, last + 2);
+   if (result != 0) return result;
+   struct allocation_map *map = &allocations[ix];
+   size_t slot = map->hint;
+   while (slot <= last && map->slots[slot] != SLOT_FREE) slot++;
+   if (slot <= last)
+   {
+      map->slots[slot] = SLOT_USED;
+      map->hint = slot + 1;
+      *data_offset = base + (off_t)slot * DATA_BLOCK_SIZE;
+      return 0;
+   }
 
    pthread_rwlock_wrlock(&index_lock);
    if (add_sizes(last_block_offsets[ix], DATA_BLOCK_SIZE, data_offset) != 0)
@@ -432,6 +579,8 @@ static int reserve_data_offset(off_t offset, off_t *data_offset)
       return -EFBIG;
    }
    last_block_offsets[ix] = *data_offset;
+   map->slots[last + 1] = SLOT_USED;
+   map->hint = last + 2;
    pthread_rwlock_unlock(&index_lock);
    return 0;
 }
@@ -498,7 +647,7 @@ static int range_exceeds_virtual(off_t offset, size_t size)
 
 
 
-static int dynfilefs_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
+static int read_locked(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
 {
     size_t tot = 0;
     off_t data_offset;
@@ -537,6 +686,16 @@ static int dynfilefs_read(const char *path, char *buf, size_t size, off_t offset
     return tot;
 }
 
+
+static int dynfilefs_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
+{
+    // Keep the mapping stable until pread completes: the old physical slot
+    // must not be punched or reused by a concurrent discard/write.
+    pthread_mutex_lock(&dynfilefs_mutex);
+    int result = read_locked(path, buf, size, offset, fi);
+    pthread_mutex_unlock(&dynfilefs_mutex);
+    return result;
+}
 
 static int dynfilefs_write(const char *path, const char *buf, size_t size, off_t offset, struct fuse_file_info *fi)
 {
@@ -583,10 +742,11 @@ static int dynfilefs_write(const char *path, const char *buf, size_t size, off_t
            {
               char block[DATA_BLOCK_SIZE];
 
-              if (reserve_data_offset(offset, &data_offset) != 0)
+              int reserve_result = reserve_data_offset(offset, &data_offset);
+              if (reserve_result != 0)
               {
                  pthread_mutex_unlock(&dynfilefs_mutex);
-                 return -EFBIG;
+                 return reserve_result;
               }
 
               // Write a full, zero-initialized 4 KiB block with the user bytes
@@ -640,6 +800,190 @@ static int dynfilefs_write(const char *path, const char *buf, size_t size, off_t
     return tot;
 }
 
+static int dynfilefs_fallocate(const char *path, int mode, off_t offset,
+                              off_t length, struct fuse_file_info *fi)
+{
+   if (strcmp(path, dynfilefs_path) != 0) return -ENOENT;
+   if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)) return -EOPNOTSUPP;
+   if (offset < 0 || length <= 0 || offset > virtual_size ||
+       length > virtual_size - offset) return -EINVAL;
+
+   pthread_mutex_lock(&dynfilefs_mutex);
+   int result = 0;
+   if (degraded_readonly) { result = -EROFS; goto out; }
+   while (length > 0)
+   {
+      int ix = offset / split_size;
+      off_t target;
+      off_t within = offset % DATA_BLOCK_SIZE;
+      off_t bytes = DATA_BLOCK_SIZE - within;
+      if (bytes > length) bytes = length;
+      result = get_data_offset(offset, &target);
+      if (result != 0) goto out;
+      if (target != 0)
+      {
+         if (within == 0 && bytes == DATA_BLOCK_SIZE)
+         {
+            result = allocation_prepare(ix, 0);
+            if (result != 0) goto out;
+            size_t slot = (target - header_size - offset_block_size) / DATA_BLOCK_SIZE;
+            retire_slot(ix, slot);
+            publish_data_offset(offset, 0);
+         }
+         else
+         {
+            result = pwrite_all(fileno(files[ix]), empty, bytes, target + within);
+            if (result != 0) { degraded_readonly = 1; goto out; }
+         }
+      }
+      offset += bytes;
+      length -= bytes;
+   }
+   // fstrim should return actual storage promptly, without requiring a later
+   // unrelated fsync. Never retire physical bytes before index durability.
+   result = sync_locked();
+out:
+   pthread_mutex_unlock(&dynfilefs_mutex);
+   return result;
+}
+
+// Fixed-width, pointer-free ioctl payload, identical for native and compat
+// callers. The cursor is a best-effort logical scan, not a storage snapshot.
+struct reclaim_request {
+   uint64_t cursor;
+   uint64_t moved_bytes;
+   uint32_t flags;
+   uint32_t done;
+};
+_Static_assert(sizeof(struct reclaim_request) == 24, "reclaim ioctl ABI must be architecture independent");
+#define RECLAIM_COMPACT 1U
+#define RECLAIM_ZEROES 2U
+#define DYNFILEFS_RECLAIM _IOWR(0xdf, 1, struct reclaim_request)
+
+static int reclaim_segment(int ix)
+{
+   int result = allocation_prepare(ix, 0);
+   if (result != 0) return result;
+   size_t last = (last_block_offsets[ix] - header_size - offset_block_size) / DATA_BLOCK_SIZE;
+   for (size_t slot = 1; slot <= last; slot++)
+      if (allocations[ix].slots[slot] == SLOT_FREE)
+         retire_slot(ix, slot);
+   return sync_locked();
+}
+
+// Holds the I/O mutex for one bounded batch. Destination data must be durable
+// before replacing a live mapping; the old slot remains retired until sync.
+static int reclaim_step(struct reclaim_request *request)
+{
+   if (degraded_readonly) return -EROFS;
+   if ((request->flags & ~(RECLAIM_COMPACT | RECLAIM_ZEROES)) ||
+       request->cursor > (uint64_t)virtual_size ||
+       request->cursor % DATA_BLOCK_SIZE != 0) return -EINVAL;
+   request->moved_bytes = 0;
+   request->done = 0;
+   int result = sync_locked();
+   if (result != 0) return result;
+   if (request->cursor == (uint64_t)virtual_size) { request->done = 1; return 0; }
+   if (request->flags == 0)
+   {
+      int ix = request->cursor / split_size;
+      result = reclaim_segment(ix);
+      if (result != 0) return result;
+      request->cursor = (uint64_t)(ix + 1) * split_size;
+      if (request->cursor > (uint64_t)virtual_size) request->cursor = virtual_size;
+   }
+   else for (int step = 0; step < 64 && request->cursor < (uint64_t)virtual_size; step++)
+   {
+      off_t offset = request->cursor;
+      int ix = offset / split_size;
+      off_t target;
+      result = get_data_offset(offset, &target);
+      if (result != 0) return result;
+      result = allocation_prepare(ix, 0);
+      if (result != 0) return result;
+      struct allocation_map *map = &allocations[ix];
+      off_t base = header_size + offset_block_size;
+      size_t source = target ? (target - base) / DATA_BLOCK_SIZE : 0;
+      size_t destination = map->hint;
+      while (destination < source && map->slots[destination] != SLOT_FREE) destination++;
+      if (destination > map->hint) map->hint = destination;
+      bool move = (request->flags & RECLAIM_COMPACT) && destination < source;
+      if (target && (move || (request->flags & RECLAIM_ZEROES)))
+      {
+         char block[DATA_BLOCK_SIZE];
+         result = read_locked(dynfilefs_path, block, sizeof(block), offset, NULL);
+         if (result != sizeof(block)) return result < 0 ? result : -EIO;
+         if ((request->flags & RECLAIM_ZEROES) && memcmp(block, empty, sizeof(block)) == 0)
+            publish_data_offset(offset, 0);
+         else if (move)
+         {
+            off_t new_target = base + (off_t)destination * DATA_BLOCK_SIZE;
+            map->slots[destination] = SLOT_USED;
+            map->hint = destination + 1;
+            result = pwrite_all(fileno(files[ix]), block, sizeof(block), new_target);
+            if (result == 0 && hook_fdatasync(fileno(files[ix])) != 0) result = -errno;
+            if (result != 0) { degraded_readonly = 1; return result; }
+            publish_data_offset(offset, new_target);
+            request->moved_bytes += DATA_BLOCK_SIZE;
+         }
+         else goto next;
+         retire_slot(ix, source);
+         result = sync_locked();
+         if (result != 0) return result;
+      }
+next:
+      request->cursor += DATA_BLOCK_SIZE;
+      if (request->cursor == (uint64_t)virtual_size || request->cursor % split_size == 0)
+      {
+         result = reclaim_segment(ix);
+         if (result != 0) return result;
+      }
+   }
+   request->done = request->cursor == (uint64_t)virtual_size;
+   return 0;
+}
+
+static int dynfilefs_ioctl(const char *path, int cmd, void *arg,
+                          struct fuse_file_info *fi, unsigned int flags, void *data)
+{
+   if (strcmp(path, dynfilefs_path) != 0) return -ENOENT;
+   if ((unsigned int)cmd != DYNFILEFS_RECLAIM) return -ENOTTY;
+   if ((flags & FUSE_IOCTL_UNRESTRICTED) || data == NULL) return -EINVAL;
+   if (fi == NULL || (fi->fh != O_RDWR + 1 && fi->fh != O_WRONLY + 1)) return -EBADF;
+   pthread_mutex_lock(&dynfilefs_mutex);
+   int result = reclaim_step(data);
+   pthread_mutex_unlock(&dynfilefs_mutex);
+   return result;
+}
+
+static int reclaim_command(int argc, char **argv)
+{
+   struct reclaim_request request = {0};
+   uint64_t moved = 0;
+   if (strcmp(argv[1], "--compact") == 0) request.flags |= RECLAIM_COMPACT;
+   if (argc == 4 && strcmp(argv[3], "--scan-zeroes") == 0) request.flags |= RECLAIM_ZEROES;
+   else if (argc != 3)
+   {
+      fprintf(stderr, "Usage: %s --reclaim|--compact MOUNT/virtual.dat [--scan-zeroes]\n", argv[0]);
+      return 2;
+   }
+   int fd = open(argv[2], O_RDWR | O_CLOEXEC);
+   if (fd < 0) { perror(argv[2]); return 1; }
+   do {
+      if (ioctl(fd, DYNFILEFS_RECLAIM, &request) != 0)
+      {
+         perror("dynfilefs reclaim");
+         close(fd);
+         return 1;
+      }
+      moved += request.moved_bytes;
+   } while (!request.done);
+   close(fd);
+   printf("Reclaim complete; moved bytes: %" PRIu64 "\n", moved);
+   printf("Measure allocated storage with du; logical image size is unchanged.\n");
+   return 0;
+}
+
 static void dynfilefs_destroy(void *fi)
 {
    size_t map_size = header_size + offset_block_size;
@@ -647,6 +991,8 @@ static void dynfilefs_destroy(void *fi)
    dynfilefs_fsync(dynfilefs_path, 0, NULL);
    for (int ix = 0; ix < max_files; ix++)
    {
+       free(allocations[ix].slots);
+       memset(&allocations[ix], 0, sizeof(allocations[ix]));
       if (indexes[ix] != NULL)
       {
          munmap(indexes[ix], map_size);
@@ -695,6 +1041,8 @@ static struct fuse_operations dynfilefs_oper = {
 	.open		= dynfilefs_open,
 	.read		= dynfilefs_read,
 	.write		= dynfilefs_write,
+	.fallocate	= dynfilefs_fallocate,
+	.ioctl		= dynfilefs_ioctl,
 	.fsync		= dynfilefs_fsync,
 	.flush		= dynfilefs_flush,
 	.release	= dynfilefs_release,
@@ -758,6 +1106,9 @@ static void usage(char * cmd)
        printf("                             in that case the previous stored value is reused.\n");
        printf("\n");
        printf("Example usage:\n");
+       printf("  %s --reclaim MOUNT/virtual.dat [--scan-zeroes]\n", cmd);
+       printf("  %s --compact MOUNT/virtual.dat [--scan-zeroes]\n", cmd);
+       printf("  Reclaim frees unused storage; only --compact moves live blocks.\n");
        printf("\n");
        printf("  # %s -f /var/lib/dynfilefs/changes.dat -s 1024 -m /mnt/dynfilefs\n", cmd);
        printf("  # mke2fs -F /mnt/virtual.dat\n");
@@ -864,6 +1215,8 @@ static void set_options(const char *options)
 
 int main(int argc, char *argv[])
 {
+    if (argc > 1 && (!strcmp(argv[1], "--reclaim") || !strcmp(argv[1], "--compact")))
+       return reclaim_command(argc, argv);
     int argument_index = 0;
     int previous_max_files = 0;
     bool main_created = false;

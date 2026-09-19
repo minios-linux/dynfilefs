@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1
 #include <stdio.h>
 #include <string.h>
 
@@ -496,10 +497,14 @@ static ssize_t lock_checking_pwrite(int fd, const void *buffer, size_t size,
 
 static void teardown_one_segment(void)
 {
+    free(allocations[0].slots);
+    memset(&allocations[0], 0, sizeof(allocations[0]));
     if (indexes[0]) { free(indexes[0]); indexes[0] = NULL; }
     if (files[0]) { fclose(files[0]); files[0] = NULL; }
     hook_pwrite = pwrite;
     hook_fdatasync = fdatasync;
+    hook_fallocate = fallocate;
+    hook_ftruncate = ftruncate;
     degraded_readonly = 0;
     short_write_pending = 0;
     fdatasync_calls = 0;
@@ -794,6 +799,241 @@ static int test_fsync_failure_latches_degraded(void)
     return 0;
 }
 
+static int punch_calls, truncate_calls;
+static int punch_unsupported(int fd, int mode, off_t offset, off_t length)
+{
+    punch_calls++;
+    errno = EOPNOTSUPP;
+    return -1;
+}
+
+static int count_truncate(int fd, off_t end)
+{
+    truncate_calls++;
+    return ftruncate(fd, end);
+}
+
+#define CHECK_RECLAIM(condition) do { if (!(condition)) { \
+    fprintf(stderr, "reclaim check failed at line %d: %s\n", __LINE__, #condition); \
+    teardown_one_segment(); return 1; } } while (0)
+
+static int discard_range(off_t offset, off_t length)
+{
+    return dynfilefs_fallocate(dynfilefs_path,
+        FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, offset, length, NULL);
+}
+
+static int test_discard_reuse(void)
+{
+    char block[DATA_BLOCK_SIZE], out[DATA_BLOCK_SIZE];
+    off_t first, replacement;
+    struct stat before, after;
+    CHECK_RECLAIM(setup_one_segment(4) == 0);
+    hook_fallocate = punch_unsupported;
+    memset(block, 0x6d, sizeof(block));
+    for (int i = 0; i < 3; i++)
+        CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, block, sizeof(block), i * DATA_BLOCK_SIZE, NULL) == sizeof(block));
+    CHECK_RECLAIM(dynfilefs_fsync(dynfilefs_path, 0, NULL) == 0);
+    CHECK_RECLAIM(get_data_offset(0, &first) == 0 && first != 0);
+    CHECK_RECLAIM(fstat(fileno(files[0]), &before) == 0);
+    CHECK_RECLAIM(discard_range(0, DATA_BLOCK_SIZE) == 0 && punch_calls == 1);
+    CHECK_RECLAIM(dynfilefs_read(dynfilefs_path, out, sizeof(out), 0, NULL) == sizeof(out));
+    CHECK_RECLAIM(memcmp(out, empty, sizeof(out)) == 0);
+    // Simulate reopening: reconstruct allocation state from durable format 400.
+    free(allocations[0].slots);
+    memset(&allocations[0], 0, sizeof(allocations[0]));
+    CHECK_RECLAIM(pread(fileno(files[0]), indexes[0], header_size + offset_block_size, 0) == header_size + offset_block_size);
+    CHECK_RECLAIM(validate_index(0) == 0);
+    CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, block, 10, 3 * DATA_BLOCK_SIZE, NULL) == 10);
+    CHECK_RECLAIM(get_data_offset(3 * DATA_BLOCK_SIZE, &replacement) == 0 && replacement == first);
+    CHECK_RECLAIM(fstat(fileno(files[0]), &after) == 0 && after.st_size == before.st_size);
+    CHECK_RECLAIM(dynfilefs_read(dynfilefs_path, out, sizeof(out), 3 * DATA_BLOCK_SIZE, NULL) == sizeof(out));
+    CHECK_RECLAIM(memcmp(out, block, 10) == 0 && memcmp(out + 10, empty, sizeof(out) - 10) == 0);
+    CHECK_RECLAIM(discard_range(0, virtual_size) == 0);
+    CHECK_RECLAIM(fstat(fileno(files[0]), &after) == 0 && after.st_size == header_size + offset_block_size);
+    CHECK_RECLAIM(last_block_offsets[0] == header_size + offset_block_size);
+    CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, block, sizeof(block), 0, NULL) == sizeof(block));
+    CHECK_RECLAIM(get_data_offset(0, &replacement) == 0 && replacement == first);
+    teardown_one_segment();
+    return 0;
+}
+
+static int test_discard_barriers(void)
+{
+    char block[DATA_BLOCK_SIZE], out[DATA_BLOCK_SIZE];
+    off_t target, disk_entry;
+    CHECK_RECLAIM(setup_one_segment(4) == 0);
+    memset(block, 0x71, sizeof(block));
+    CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, block, sizeof(block), 0, NULL) == sizeof(block));
+    CHECK_RECLAIM(dynfilefs_fsync(dynfilefs_path, 0, NULL) == 0);
+    CHECK_RECLAIM(get_data_offset(0, &target) == 0);
+    hook_fallocate = punch_unsupported;
+    hook_ftruncate = count_truncate;
+    hook_pwrite = failing_pwrite;
+    CHECK_RECLAIM(discard_range(0, DATA_BLOCK_SIZE) == -EIO);
+    CHECK_RECLAIM(degraded_readonly && punch_calls == 0 && truncate_calls == 0);
+    CHECK_RECLAIM(pread(fileno(files[0]), &disk_entry, sizeof(disk_entry), header_size) == sizeof(disk_entry));
+    CHECK_RECLAIM(disk_entry == target);
+    CHECK_RECLAIM(pread(fileno(files[0]), out, sizeof(out), target) == sizeof(out) && memcmp(out, block, sizeof(out)) == 0);
+    CHECK_RECLAIM(allocations[0].slots[1] == SLOT_RETIRED);
+    CHECK_RECLAIM(discard_range(0, DATA_BLOCK_SIZE) == -EROFS);
+    hook_pwrite = pwrite;
+    // An uncertain index sync must also postpone all physical reclamation.
+    fdatasync_calls = 0;
+    fail_fdatasync_call = 2;
+    hook_fdatasync = staged_fdatasync;
+    CHECK_RECLAIM(dynfilefs_fsync(dynfilefs_path, 0, NULL) == -EIO);
+    CHECK_RECLAIM(truncate_calls == 0 && allocations[0].slots[1] == SLOT_RETIRED);
+    hook_fdatasync = fdatasync;
+    CHECK_RECLAIM(dynfilefs_fsync(dynfilefs_path, 0, NULL) == 0 && truncate_calls == 1);
+    CHECK_RECLAIM(degraded_readonly); // Sync retry does not silently re-enable writes.
+    teardown_one_segment();
+    return 0;
+}
+
+static int test_discard_partial_segments(void)
+{
+    char block[DATA_BLOCK_SIZE], out[DATA_BLOCK_SIZE];
+    CHECK_RECLAIM(setup_one_segment(4) == 0);
+    max_files = 2;
+    virtual_size = split_size * 2;
+    files[1] = tmpfile();
+    indexes[1] = calloc(1, header_size + offset_block_size);
+    CHECK_RECLAIM(files[1] != NULL && indexes[1] != NULL);
+    CHECK_RECLAIM(ftruncate(fileno(files[1]), header_size + offset_block_size) == 0);
+    last_block_offsets[1] = header_size + offset_block_size;
+    memset(block, 0x5a, sizeof(block));
+    for (off_t offset = split_size - DATA_BLOCK_SIZE; offset <= split_size; offset += DATA_BLOCK_SIZE)
+        CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, block, sizeof(block), offset, NULL) == sizeof(block));
+    CHECK_RECLAIM(discard_range(split_size - DATA_BLOCK_SIZE / 2, DATA_BLOCK_SIZE) == 0);
+    CHECK_RECLAIM(dynfilefs_read(dynfilefs_path, out, sizeof(out), split_size - DATA_BLOCK_SIZE, NULL) == sizeof(out));
+    CHECK_RECLAIM(memcmp(out, block, DATA_BLOCK_SIZE / 2) == 0 && memcmp(out + DATA_BLOCK_SIZE / 2, empty, DATA_BLOCK_SIZE / 2) == 0);
+    CHECK_RECLAIM(dynfilefs_read(dynfilefs_path, out, sizeof(out), split_size, NULL) == sizeof(out));
+    CHECK_RECLAIM(memcmp(out, empty, DATA_BLOCK_SIZE / 2) == 0 && memcmp(out + DATA_BLOCK_SIZE / 2, block, DATA_BLOCK_SIZE / 2) == 0);
+    CHECK_RECLAIM(discard_range(-1, 1) == -EINVAL);
+    CHECK_RECLAIM(discard_range(virtual_size - 1, 2) == -EINVAL);
+    CHECK_RECLAIM(discard_range(0, 0) == -EINVAL);
+    CHECK_RECLAIM(dynfilefs_fallocate(dynfilefs_path, 0, 0, DATA_BLOCK_SIZE, NULL) == -EOPNOTSUPP);
+    CHECK_RECLAIM(discard_range(split_size - DATA_BLOCK_SIZE, DATA_BLOCK_SIZE * 2) == 0);
+    CHECK_RECLAIM(validate_index(0) == 0 && validate_index(1) == 0);
+    free(indexes[1]); indexes[1] = NULL;
+    fclose(files[1]); files[1] = NULL;
+    free(allocations[1].slots); memset(&allocations[1], 0, sizeof(allocations[1]));
+    teardown_one_segment();
+    return 0;
+}
+
+static int test_compact(void)
+{
+    char block[DATA_BLOCK_SIZE], out[DATA_BLOCK_SIZE];
+    off_t before, after;
+    struct stat st;
+    struct reclaim_request request = {0};
+    struct fuse_file_info fi = { .flags = O_RDWR };
+    CHECK_RECLAIM(dynfilefs_open(dynfilefs_path, &fi) == 0);
+    CHECK_RECLAIM(setup_one_segment(4) == 0);
+    hook_fallocate = punch_unsupported;
+    memset(block, 0x2c, sizeof(block));
+    for (int i = 0; i < 4; i++)
+        CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, block, sizeof(block), i * DATA_BLOCK_SIZE, NULL) == sizeof(block));
+    CHECK_RECLAIM(get_data_offset(3 * DATA_BLOCK_SIZE, &before) == 0);
+    CHECK_RECLAIM(discard_range(0, 3 * DATA_BLOCK_SIZE) == 0);
+    CHECK_RECLAIM(dynfilefs_ioctl(dynfilefs_path, DYNFILEFS_RECLAIM, NULL, &fi, 0, &request) == 0 && request.done);
+    CHECK_RECLAIM(get_data_offset(3 * DATA_BLOCK_SIZE, &after) == 0 && after == before);
+    request = (struct reclaim_request){ .flags = RECLAIM_COMPACT };
+    CHECK_RECLAIM(dynfilefs_ioctl(dynfilefs_path, DYNFILEFS_RECLAIM, NULL, &fi, 0, &request) == 0 && request.done && request.moved_bytes == DATA_BLOCK_SIZE);
+    CHECK_RECLAIM(get_data_offset(3 * DATA_BLOCK_SIZE, &after) == 0 && after < before);
+    CHECK_RECLAIM(fstat(fileno(files[0]), &st) == 0 && st.st_size == after + DATA_BLOCK_SIZE);
+    CHECK_RECLAIM(dynfilefs_read(dynfilefs_path, out, sizeof(out), 3 * DATA_BLOCK_SIZE, NULL) == sizeof(out) && memcmp(out, block, sizeof(out)) == 0);
+    CHECK_RECLAIM(validate_index(0) == 0);
+    // Zero scan is opt-in and does not need relocation.
+    CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, empty, sizeof(block), 3 * DATA_BLOCK_SIZE, NULL) == sizeof(block));
+    request = (struct reclaim_request){ .flags = RECLAIM_ZEROES };
+    CHECK_RECLAIM(dynfilefs_ioctl(dynfilefs_path, DYNFILEFS_RECLAIM, NULL, &fi, 0, &request) == 0 && request.done);
+    CHECK_RECLAIM(get_data_offset(3 * DATA_BLOCK_SIZE, &after) == 0 && after == 0);
+    fi.flags = O_RDONLY;
+    CHECK_RECLAIM(dynfilefs_open(dynfilefs_path, &fi) == 0);
+    CHECK_RECLAIM(dynfilefs_ioctl(dynfilefs_path, DYNFILEFS_RECLAIM, NULL, &fi, 0, &request) == -EBADF);
+    teardown_one_segment();
+    return 0;
+}
+
+static ssize_t fail_index_pwrite(int fd, const void *buffer, size_t size, off_t offset)
+{
+    if (offset < header_size + offset_block_size) { errno = EIO; return -1; }
+    return pwrite(fd, buffer, size, offset);
+}
+
+static int test_compact_failure(void)
+{
+    char block[DATA_BLOCK_SIZE], out[DATA_BLOCK_SIZE];
+    off_t source, disk_entry;
+    struct reclaim_request request = { .flags = RECLAIM_COMPACT };
+    CHECK_RECLAIM(setup_one_segment(4) == 0);
+    hook_fallocate = punch_unsupported;
+    memset(block, 0x7e, sizeof(block));
+    CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, block, sizeof(block), 0, NULL) == sizeof(block));
+    CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, block, sizeof(block), DATA_BLOCK_SIZE, NULL) == sizeof(block));
+    CHECK_RECLAIM(discard_range(0, DATA_BLOCK_SIZE) == 0);
+    CHECK_RECLAIM(get_data_offset(DATA_BLOCK_SIZE, &source) == 0);
+    hook_pwrite = fail_index_pwrite;
+    hook_ftruncate = count_truncate;
+    CHECK_RECLAIM(reclaim_step(&request) == -EIO && degraded_readonly && truncate_calls == 0);
+    CHECK_RECLAIM(pread(fileno(files[0]), &disk_entry, sizeof(disk_entry), header_size + sizeof(off_t)) == sizeof(disk_entry) && disk_entry == source);
+    CHECK_RECLAIM(pread(fileno(files[0]), out, sizeof(out), source) == sizeof(out) && memcmp(out, block, sizeof(out)) == 0);
+    // New in-memory mapping also remains readable after the publication error.
+    CHECK_RECLAIM(dynfilefs_read(dynfilefs_path, out, sizeof(out), DATA_BLOCK_SIZE, NULL) == sizeof(out) && memcmp(out, block, sizeof(out)) == 0);
+    teardown_one_segment();
+    return 0;
+}
+
+static int test_reclaim_model(void)
+{
+    enum { BLOCKS = 16, BYTES = BLOCKS * DATA_BLOCK_SIZE };
+    unsigned char expected[BYTES] = {0}, actual[BYTES], input[DATA_BLOCK_SIZE];
+    uint32_t state = 0x4197e;
+    CHECK_RECLAIM(setup_one_segment(BLOCKS) == 0);
+    hook_fallocate = punch_unsupported;
+    for (int step = 0; step < 300; step++)
+    {
+        state = state * 1664525U + 1013904223U;
+        size_t offset = state % BYTES;
+        size_t length = 1 + (state >> 16) % DATA_BLOCK_SIZE;
+        if (length > BYTES - offset) length = BYTES - offset;
+        if (step % 3 == 0)
+        {
+            CHECK_RECLAIM(discard_range(offset, length) == 0);
+            memset(expected + offset, 0, length);
+        }
+        else
+        {
+            memset(input, step % 7 ? state >> 24 : 0, length);
+            CHECK_RECLAIM(dynfilefs_write(dynfilefs_path, (char *)input, length, offset, NULL) == (int)length);
+            memcpy(expected + offset, input, length);
+        }
+        if (step % 5 == 0)
+        {
+            struct reclaim_request request = { .flags = RECLAIM_COMPACT | RECLAIM_ZEROES };
+            CHECK_RECLAIM(reclaim_step(&request) == 0 && request.done);
+        }
+        if (step % 17 == 0)
+        {
+            struct stat st;
+            CHECK_RECLAIM(dynfilefs_fsync(dynfilefs_path, 0, NULL) == 0);
+            free(allocations[0].slots);
+            memset(&allocations[0], 0, sizeof(allocations[0]));
+            CHECK_RECLAIM(pread(fileno(files[0]), indexes[0], header_size + offset_block_size, 0) == header_size + offset_block_size);
+            CHECK_RECLAIM(fstat(fileno(files[0]), &st) == 0);
+            last_block_offsets[0] = recover_last_block_offset(st.st_size, header_size + offset_block_size);
+        }
+        CHECK_RECLAIM(validate_index(0) == 0);
+        CHECK_RECLAIM(dynfilefs_read(dynfilefs_path, (char *)actual, BYTES, 0, NULL) == BYTES);
+        CHECK_RECLAIM(memcmp(actual, expected, BYTES) == 0);
+    }
+    teardown_one_segment();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -802,6 +1042,12 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "mount-options") == 0)
         return test_mount_options();
+    if (strcmp(argv[1], "discard-reuse") == 0) return test_discard_reuse();
+    if (strcmp(argv[1], "discard-barriers") == 0) return test_discard_barriers();
+    if (strcmp(argv[1], "discard-partial-segments") == 0) return test_discard_partial_segments();
+    if (strcmp(argv[1], "compact") == 0) return test_compact();
+    if (strcmp(argv[1], "compact-failure") == 0) return test_compact_failure();
+    if (strcmp(argv[1], "reclaim-model") == 0) return test_reclaim_model();
     if (strcmp(argv[1], "size-parsing") == 0)
         return test_size_parsing();
     if (strcmp(argv[1], "read-at-eof") == 0)

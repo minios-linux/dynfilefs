@@ -12,8 +12,11 @@ EXTRA_DIST             = \
 	README.md \
 	autogen.sh \
 	tests/fuse.h \
+	tests/fuse-reclaim.py \
+	tests/backing-reclaim.py \
 	tests/test_dynfilefs.c \
 	tests/run.sh \
+	tests/metadata.sh \
 	debian/changelog \
 	debian/control \
 	debian/copyright \
