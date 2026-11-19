@@ -17,6 +17,7 @@
 #endif
 
 struct storage;
+struct reclaim_request;
 struct storage_snapshot;
 
 struct storage_info
@@ -34,6 +35,8 @@ int storage_read(struct storage *storage, void *buffer, size_t size, off_t offse
 int storage_write(struct storage *storage, const void *buffer, size_t size, off_t offset);
 int storage_read_extent(struct storage *storage, off_t offset, size_t size, int *fd, off_t *position);
 int storage_sync(struct storage *storage);
+int storage_discard(struct storage *storage, off_t offset, off_t length);
+int storage_reclaim(struct storage *storage, struct reclaim_request *request);
 // Finalize a stopped mount; afterward only retry finish or close the instance.
 int storage_finish(struct storage *storage);
 int storage_get_info(struct storage *storage, struct storage_info *info);

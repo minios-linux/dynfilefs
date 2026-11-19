@@ -138,10 +138,10 @@ static int inspect_legacy(int fd, struct storage_info *info)
     if (!result) result=read_at(fd, magic, sizeof(magic), 0);
     if (!result && !memcmp(magic, "DYNFS", 5)) result=-EPROTONOSUPPORT;
     if (!result) result=read_at(fd, header, sizeof(header), 2048);
-    if (!result && le64toh(header[0])!=500) result=-EPROTONOSUPPORT;
+    if (!result && le64toh(header[0])!=500 && le64toh(header[0])!=400) result=-EPROTONOSUPPORT;
     if (!result)
     {
-        info->version=500; info->split=le64toh(header[1]); info->size=le64toh(header[2]);
+        info->version=le64toh(header[0]); info->split=le64toh(header[1]); info->size=le64toh(header[2]);
         if (!info->size || info->size > INT64_MAX || info->size%4096) result=-EINVAL;
         if (!info->split || info->split > INT64_MAX || info->split%4096) result=-EINVAL;
     }

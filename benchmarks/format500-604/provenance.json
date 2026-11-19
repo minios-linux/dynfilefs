@@ -1,0 +1,23 @@
+{
+  "date": "2026-11-19",
+  "upstream500_tag": "dynfilefs-v5.01",
+  "upstream604_tag": "dynfilefs-v6.04",
+  "upstream604_commit": "8cdac32b82731d8980d4a86aee6cf4e3d407b1f6",
+  "backend": "MiniOS 6.04 port (not an upstream binary)",
+  "binaries": {
+    "upstream500": {
+      "sha256": "67729446f0abbad10216434cac35030a5b583c819881512c8cce5d4d5288ef35",
+      "bytes": 202920
+    },
+    "upstream604": {
+      "sha256": "d5d5dc47b86930952653a8d64ae587d266df321bf1c3249529d244d956ccac28",
+      "bytes": 230392
+    },
+    "minios604": {
+      "sha256": "a0aa8db2b01f8eaa26493f51c80197cea75cca3e622e290fcc7e17033e01b568",
+      "bytes": 237080
+    }
+  },
+  "reference": "Original author static i686 binaries extracted with git show from the exact tags",
+  "notes": "Main run: 3 repeats, ext4 + FAT32 practical and ext4 + tmpfs raw fio. Supplemental: 2 repeats, ext4 practical, auto-snapshot disabled on 6.04 only. Host WSL2, hot cache; NOT physical flash speed."
+}

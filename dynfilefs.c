@@ -20,6 +20,9 @@
 #include <string.h>
 #include <unistd.h>
 #include "storage.h"
+#include "legacy.h"
+#include "reclaim.h"
+#include "upgrade.h"
 #include "format.h"
 #include "durable.h"
 #include "freeze.h"
@@ -163,7 +166,7 @@ static int dynfilefs_readdir(const char *path, void *buffer, fuse_fill_dir_t fil
 // Pin saved mappings until release and reject every writable snapshot open.
 static int dynfilefs_open(const char *path, struct fuse_file_info *fi)
 {
-    if (!strcmp(path, disk_path)) return 0;
+    if (!strcmp(path, disk_path)) { fi->fh=(fi->flags&O_ACCMODE)+1; return 0; }
     if (text_file(path))
     {
         int writable=(fi->flags&O_ACCMODE)!=O_RDONLY || (fi->flags&O_TRUNC);
@@ -188,6 +191,7 @@ static int dynfilefs_open(const char *path, struct fuse_file_info *fi)
 // Drop directory/control buffers or the reference protecting a saved image.
 static int dynfilefs_release(const char *path, struct fuse_file_info *fi)
 {
+    if (!strcmp(path, disk_path)) { fi->fh=0; return 0; }
     if (!fi->fh) return 0;
     if (text_file(path) || !strcmp(path, snapshots_path))
     {
@@ -335,7 +339,7 @@ static int dynfilefs_fsync(const char *path, int datasync, struct fuse_file_info
 // Keep sizes fixed; shell redirection must not change a control before its write.
 static int dynfilefs_truncate(const char *path, off_t size, struct fuse_file_info *fi)
 {
-    if (!strcmp(path, disk_path)) return 0;
+    if (!strcmp(path, disk_path)) return (uint64_t)size==storage_size(disk) ? 0 : -EOPNOTSUPP;
     uint64_t id=snapshot_id(path);
     if (!strcmp(path, snapshot_path)) return size ? -EINVAL : 0;
     return text_file(path) || id ? -EROFS : -ENOENT;
@@ -357,6 +361,26 @@ static int dynfilefs_chown(const char *path, uid_t uid, gid_t gid, struct fuse_f
     return text_file(path) || id ? -EROFS : -ENOENT;
 }
 
+// Linux loop discard reaches FUSE as PUNCH_HOLE|KEEP_SIZE; preserve the ABI.
+static int dynfilefs_fallocate(const char *path, int mode, off_t offset,
+                              off_t length, struct fuse_file_info *fi)
+{
+    if (strcmp(path, disk_path)) return -ENOENT;
+    if (mode!=(FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE)) return -EOPNOTSUPP;
+    if (!fi || (fi->fh!=O_RDWR+1 && fi->fh!=O_WRONLY+1)) return -EBADF;
+    return storage_discard(disk, offset, length);
+}
+
+static int dynfilefs_ioctl(const char *path, int command, void *arg,
+                          struct fuse_file_info *fi, unsigned flags, void *data)
+{
+    if (strcmp(path, disk_path)) return -ENOENT;
+    if ((unsigned)command!=DYNFILEFS_RECLAIM) return -ENOTTY;
+    if ((flags&FUSE_IOCTL_UNRESTRICTED) || !data) return -EINVAL;
+    if (!fi || (fi->fh!=O_RDWR+1 && fi->fh!=O_WRONLY+1)) return -EBADF;
+    return storage_reclaim(disk, data);
+}
+
 static const struct fuse_operations operations={
     .init=dynfilefs_init,
     .getattr=dynfilefs_getattr,
@@ -369,6 +393,8 @@ static const struct fuse_operations operations={
     .write=dynfilefs_write,
     .read_buf=dynfilefs_read_buf,
     .fsync=dynfilefs_fsync,
+    .fallocate=dynfilefs_fallocate,
+    .ioctl=dynfilefs_ioctl,
     .truncate=dynfilefs_truncate,
     .chmod=dynfilefs_chmod,
     .chown=dynfilefs_chown,
@@ -381,6 +407,8 @@ static void usage(const char *program)
     printf("usage: %s -f storage_file -m mount_dir [-s size_MiB] [-p split_MiB] [-d] [--restore NAME] [--protect ID]\n", program);
     printf("       %s -o size=size_MiB,split=split_MiB storage_file mount_dir\n", program);
     printf("       %s -f storage_file --info|--snapshots [--json]\n", program);
+    printf("       %s --upgrade400 SOURCE_METADATA NEW_DIRECTORY\n", program);
+    printf("       %s --reclaim|--compact MOUNT/virtual.dat [--scan-zeroes]\n", program);
     printf("\n");
     printf("  -f, --file PATH       Storage metadata file; data parts use .0, .1, ...\n");
     printf("  -m, --mountdir PATH   Empty mount directory for virtual.dat and snapshot controls.\n");
@@ -394,6 +422,7 @@ static void usage(const char *program)
     printf("  --restore NAME       Start from a saved point; also available as -o restore=NAME.\n");
     printf("  --protect ID         Retain an exact snapshot ID throughout this mount; repeat for more IDs.\n");
     printf("  --no-auto-snapshots  Mount without automatic startup or clean-end snapshots.\n");
+    printf("Format-400 storage uses the sibling compatibility backend, without conversion.\n");
     printf("\nFormat-500 storage converts automatically on its first mount.\n");
     printf("By default each session starts at a saved point; a changed clean unmount creates a new one.\n");
     printf("The latest ten automatic points are retained; manually named points stay until deleted.\n");
@@ -436,6 +465,9 @@ static void add_protection(const char *text, uint64_t **ids, size_t *count)
 // Parse mount and fstab options.
 int main(int argc, char **argv)
 {
+    if (argc>1 && (!strcmp(argv[1], "--reclaim") || !strcmp(argv[1], "--compact")))
+        return reclaim_command(argc, argv);
+    if (argc>1 && !strcmp(argv[1], "--upgrade400")) return upgrade_command(argc, argv);
     if (argc>1 && !strcmp(argv[1], "--metadata")) return durable_command(argc, argv);
     const char *file="", *mount="", *restore=NULL;
     uint64_t *protected_ids=NULL;
@@ -526,6 +558,16 @@ int main(int argc, char **argv)
     if (!*mount && optind < argc) mount=argv[optind++];
     if (!*file || !*mount || optind != argc) { usage(argv[0]); return 1; }
     if (restore && !*restore) { fprintf(stderr, "A named snapshot is required for --restore.\n"); return 1; }
+    // Existing 400 stores must not be implicitly migrated or reopened as 600.
+    struct storage_info existing;
+    if (!storage_inspect(file, &existing) && existing.version==400)
+    {
+        if (restore || protected_count)
+        { fprintf(stderr, "Saved snapshots are unavailable for format 400.\n"); return 1; }
+        int status=legacy400_exec(file, mount, size, increase, split, debug, 0);
+        fprintf(stderr, "Cannot start format-400 backend: %s\n", strerror(-status));
+        return 1;
+    }
     char *directory=realpath(mount, NULL);
     if (!directory) { fprintf(stderr, "Cannot resolve mount directory: %s\n", strerror(errno)); return 1; }
     // Pin the parent, not the FUSE root itself: an owned mount handle would prevent unmount.

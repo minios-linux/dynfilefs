@@ -1,0 +1,98 @@
+.TH DYNFILEFS 8 "November 2026" "MiniOS DynFileFS 6.04" "System Administration"
+.SH NAME
+dynfilefs \- thin virtual disk through FUSE with format-400 compatibility
+.SH SYNOPSIS
+.B dynfilefs
+\-f STORAGE \-m DIRECTORY [\-s MiB] [\-p MiB] [\-d] [\-\-restore NAME]
+.br
+.B dynfilefs
+\-f STORAGE \-\-info|\-\-snapshots [\-\-json]
+.br
+.B dynfilefs
+\-\-reclaim MOUNT/virtual.dat [\-\-scan\-zeroes]
+.br
+.B dynfilefs
+\-\-compact MOUNT/virtual.dat [\-\-scan\-zeroes]
+.br
+.B dynfilefs
+\-\-upgrade400 SOURCE_METADATA NEW_DIRECTORY
+.SH DESCRIPTION
+DynFileFS exposes virtual.dat through FUSE 3. Backing files grow as data is
+written, with independently sized parts suitable for FAT32. The default format
+is upstream 600 from release 6.04. Upstream snapshots, journaling, rolling
+checkpoints, bounded index cache and rollback restoration are preserved.
+The legacy format-400 backend is an installed sibling, not an on-disk converter.
+.SH OPTIONS
+.TP
+.BR \-f ,\ \-\-file\ PATH
+Metadata path. Data parts use .0, .1 and further numeric suffixes.
+.TP
+.BR \-m ,\ \-\-mountdir\ PATH
+Empty FUSE mount directory.
+.TP
+.BR \-s ,\ \-\-size\ MiB
+Virtual capacity. +N increases it by N MiB; shrink requests are ignored.
+.TP
+.BR \-p ,\ \-\-split\ MiB
+Maximum physical part size, default 4088 MiB, retained for existing storage.
+.TP
+.BR \-d
+Remain in foreground for FUSE diagnostics.
+.TP
+.BR \-i ,\ \-\-info
+Inspect existing storage without modifying it; supports formats 400, 500, 600.
+.TP
+.BR \-\-snapshots
+Inspect saved names, stable IDs and ancestry.
+.TP
+.BR \-\-json
+Print offline info or snapshot history as JSON.
+.TP
+.BR \-\-restore\ NAME
+Start the volume from a saved snapshot.
+.TP
+.BR \-\-protect\ ID
+Keep a saved immutable image by stable ID for this mount.
+.TP
+.BR \-\-no-auto-snapshots
+Disable automatic startup/clean-end snapshots for this mount; manual snapshots remain available.
+.TP
+.BR \-\-reclaim\ PATH
+Reclaim physically unreferenced blocks without relocating live data. Operates
+through the running daemon and requires a writable image descriptor.
+.TP
+.BR \-\-compact\ PATH
+Explicit relocation of eligible data and index pages into earlier free slots.
+This incurs additional flash writes and is never an automatic fallback.
+.TP
+.BR \-\-scan-zeroes
+Scan mapped logical blocks for zero content while reclaiming. Does not infer
+the inner filesystem's free extents.
+.TP
+.BR \-\-upgrade400\ SOURCE_METADATA\ NEW_DIRECTORY
+Convert a stopped format-400 storage into a separate validated format-600
+container. Never overwrite the original; target directory must not exist.
+.SH DISCARD AND SNAPSHOTS
+FITRIM must operate on the actual inner ext4 filesystem, not combined
+AUFS/OverlayFS root. Complete 4 KiB logical blocks become holes; partial
+ranges use copy-on-write zeroing. Physical bytes are reclaimed only after the
+index is durable and when no checkpoint, saved snapshot or descriptor reply
+still needs them. Snapshot retention belongs to the upstream snapshot manager;
+MiniOS reclaim never deletes saved snapshots. On FAT32/exFAT unsupported hole
+punching uses slot reuse and tail truncation, and optional manual compaction.
+The logical capacity is never reduced by reclaim.
+.SH COMPATIBILITY
+Format 500 automatically converts to upstream format 600 on its first mount.
+Format 400 is opened by the installed dynfilefs400 sibling without conversion.
+To upgrade format 400, stop and detach it, use \-\-upgrade400 and verify the
+new copy before switching the MiniOS default session. LUKS2 ciphertext and
+UUID are preserved; no encryption key or discard passthrough is required.
+Upgrading does not automatically change the MiniOS boot initrd.
+.SH ERRORS
+After an uncertain in-place write or destructive physical reclamation error,
+the affected daemon rejects further changes rather than publishing potentially
+unsafe current state. Safe checkpoint/COW faults retain upstream retry rules.
+.SH SEE ALSO
+.BR mount.dynfilefs (8),
+.BR fstrim (8),
+.BR minios-session (8)

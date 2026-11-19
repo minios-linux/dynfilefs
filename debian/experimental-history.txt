@@ -1,0 +1,31 @@
+Obsolete unpublished test-package labels, retained for provenance only.
+
+dynfilefs (6.00-1~minios3) unstable; urgency=medium
+
+  * Pin the backing directory and use directory-relative file operations.
+  * Keep lazy parts, journals, rollback and cleanup working after initrd pivot_root.
+  * Add directory-relocation and no-proc root-change regression tests.
+  * Validate real loop/ext4, FAT32, exFAT, LUKS2 and Secure Boot operation.
+
+ -- MiniOS contributors <crims0n@minios.dev>  Fri, 13 Nov 2026 16:18:06 +0300
+
+dynfilefs (6.00-1~minios2) unstable; urgency=medium
+
+  * Add verified offline format-400 conversion into a new directory.
+  * Preserve the source and refuse active, malformed or replaced source stores.
+  * Retain a source-built format-400 backend and dispatch without conversion.
+  * Include both static i686 backends for initramfs and add upgrade fault tests.
+  * Inspect format 400 without mounting or modifying it.
+
+ -- MiniOS contributors <crims0n@minios.dev>  Fri, 13 Nov 2026 15:13:37 +0300
+
+dynfilefs (6.00-1~minios1) unstable; urgency=medium
+
+  * Base MiniOS additions on upstream 49e5546, retaining format 600.
+  * Add rollback-aware discard, reclaim and explicit compaction.
+  * Retain upstream journal, allocator, parallel I/O and direct reads.
+  * Preserve reclaim ABI and stop unsafe mutations after I/O faults.
+  * Run upstream and MiniOS backend tests during package builds.
+  * Keep deployed format-400 initrd integration unchanged.
+
+ -- MiniOS contributors <crims0n@minios.dev>  Fri, 13 Nov 2026 15:00:00 +0300

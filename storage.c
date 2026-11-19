@@ -5,6 +5,7 @@
 #include "bitmap.h"
 #include "journal.h"
 #include "report.h"
+#include "reclaim.h"
 #include <dirent.h>
 #include <endian.h>
 #include <errno.h>
@@ -24,7 +25,7 @@
 #error DYN_CACHE_PAGES must be a positive multiple of LOCK_COUNT
 #endif
 
-struct part { int fd, dirty; uint64_t blocks; };
+struct part { int fd, dirty, no_punch; uint64_t blocks; };
 struct leaf_page
 {
     uint64_t entries[512];
@@ -65,6 +66,7 @@ struct storage
     pthread_cond_t wake;
     size_t readers, waiting;
     int writer;
+    int degraded_readonly;
 };
 
 // Waiting synchronization requests stop new I/O from starving the barrier.
@@ -101,6 +103,18 @@ static void leave_barrier(struct storage *storage)
     storage->writer=0;
     pthread_cond_broadcast(&storage->wake);
     pthread_mutex_unlock(&storage->gate);
+}
+
+// Unsafe mutation errors must not be followed by a new checkpoint or snapshot.
+static int mutation_status(const struct storage *storage)
+{
+    return __atomic_load_n(&storage->degraded_readonly, __ATOMIC_ACQUIRE) ? -EROFS : 0;
+}
+
+static int latch_failure(struct storage *storage, int error)
+{
+    __atomic_store_n(&storage->degraded_readonly, 1, __ATOMIC_RELEASE);
+    return error;
 }
 
 // Physical addresses use fixed-size file windows; files themselves grow lazily.
@@ -550,6 +564,7 @@ int storage_write(struct storage *storage, const void *buffer, size_t size, off_
     enter_io(storage);
     while (total < size)
     {
+        if ((result=mutation_status(storage))) break;
         size_t index=offset/(4096*512), entry=(offset/4096)%512;
         size_t length=4096-offset%4096;
         if (length > size-total) length=size-total;
@@ -585,6 +600,7 @@ int storage_write(struct storage *storage, const void *buffer, size_t size, off_
             uint64_t target=copy ? 0 : old;
             if (copy) result=allocate_blocks(storage, blocks, &target, &blocks);
             if (!result) result=write_physical(storage, target, buffer, blocks*4096, 0);
+            if (result && !copy) latch_failure(storage, result);
             if (copy && result && target) release_blocks(storage, target, blocks);
             if (!result && copy)
             {
@@ -610,7 +626,11 @@ int storage_write(struct storage *storage, const void *buffer, size_t size, off_
             if (result && target) release_blocks(storage, target, 1);
             if (!result) { entries[entry]=target; release_blocks(storage, old, 1); }
         }
-        else result=write_physical(storage, old, buffer, length, offset%4096);
+        else
+        {
+            result=write_physical(storage, old, buffer, length, offset%4096);
+            if (result) latch_failure(storage, result); // in-place bytes may be uncertain
+        }
 written:
         pthread_mutex_unlock(lock);
         if (result) break;
@@ -714,6 +734,301 @@ static int sync_locked(struct storage *storage)
     return 0;
 }
 
+// MiniOS reclaim operations. Execute bounded batches behind the checkpoint barrier;
+// allocation state remains the upstream format-600 bitmap and snapshot history.
+static int slot_pinned(struct storage *storage, uint64_t slot)
+{
+    return slot >= storage->map.slots || map_test(storage->map.used, slot) ||
+           map_protected(&storage->map, slot);
+}
+
+// The allocator's free-run indexes are maintained by bitmap.c, never hand-edited.
+static void update_tail_candidates(struct storage *storage)
+{
+    storage->tail_count=0;
+    for (size_t i=storage->part_count; i-- > 0;)
+        if (storage->parts[i].fd >= 0 && storage->parts[i].blocks < storage->capacity)
+            storage->tails[storage->tail_count++]=i;
+}
+
+static int punch_physical(struct storage *storage, size_t part, uint64_t first, uint64_t count)
+{
+    struct part *file=&storage->parts[part];
+    if (!count || file->fd<0 || file->no_punch) return 0;
+    if (!fallocate(file->fd, FALLOC_FL_PUNCH_HOLE|FALLOC_FL_KEEP_SIZE,
+                   (off_t)(first*4096), (off_t)(count*4096)))
+    { file->dirty=1; return 0; }
+    if (errno==EOPNOTSUPP || errno==ENOSYS || errno==EINVAL)
+    { file->no_punch=1; return 0; }
+    return latch_failure(storage, -errno);
+}
+
+// Do not truncate anything referenced by a saved image, checkpoint or FUSE
+// descriptor. Retain mounted file handles until their normal shutdown.
+static int trim_online_tail(struct storage *storage, size_t index)
+{
+    struct part *part=&storage->parts[index];
+    if (part->fd<0 || !part->blocks) return 0;
+    uint64_t first=index*storage->capacity;
+    uint64_t live=part->blocks;
+    while (live && !slot_pinned(storage, first+live-1)) live--;
+    if (live==part->blocks) return 0;
+    if (ftruncate(part->fd, (off_t)(live*4096))) return latch_failure(storage, -errno);
+    map_forget_available(&storage->map, first+live, part->blocks-live);
+    part->blocks=live; part->dirty=1;
+    update_tail_candidates(storage);
+    return 0;
+}
+
+// Only old references explicitly removed by the prior durable checkpoint may be
+// physically reclaimed. No snapshots are deleted to make space for discard.
+static int cleanup_discarded(struct storage *storage, const uint64_t *refs, size_t count)
+{
+    size_t parts[64], used=0;
+    int result=0;
+    for (size_t i=0; i<count && !result; i++)
+    {
+        uint64_t ref=refs[i];
+        if (!ref || slot_pinned(storage, ref-1)) continue;
+        size_t part=(ref-1)/storage->capacity;
+        size_t j=0;
+        for (; j<used && parts[j]!=part; j++) {}
+        if (j==used) parts[used++]=part;
+        result=punch_physical(storage, part, (ref-1)%storage->capacity, 1);
+    }
+    for (size_t i=0; i<used && !result; i++)
+    {
+        struct part *file=&storage->parts[parts[i]];
+        result=trim_online_tail(storage, parts[i]);
+        if (!result && file->dirty)
+        {
+            if (fsync(file->fd)) result=latch_failure(storage, -errno);
+            else file->dirty=0;
+        }
+    }
+    return result;
+}
+
+// Partial discard always uses copy-on-write; never zero an old physical slot
+// in place, even if current snapshot references are temporarily unavailable.
+static int discard_block(struct storage *storage, off_t offset, size_t length, uint64_t *retired)
+{
+    size_t index=offset/(4096*512), entry=(offset/4096)%512;
+    int result=load_leaf(storage, index, 0);
+    if (result) return result;
+    struct leaf_page *page=storage->leaves[index].page;
+    uint64_t old=page ? page->entries[entry] : 0;
+    *retired=0;
+    if (!old) return 0;
+    result=writable_leaf(storage, index);
+    if (result) return result;
+    uint64_t target=0;
+    if (offset%4096 || length!=4096)
+    {
+        unsigned char block[4096];
+        size_t blocks=0;
+        result=read_physical(storage, old, block, sizeof(block), 0);
+        if (!result) result=allocate_blocks(storage, 1, &target, &blocks);
+        if (result) return result;
+        memset(block+offset%4096, 0, length);
+        result=write_physical(storage, target, block, sizeof(block), 0);
+        if (result) { release_blocks(storage, target, 1); return result; }
+    }
+    storage->leaves[index].page->entries[entry]=target;
+    release_blocks(storage, old, 1);
+    *retired=old;
+    return 0;
+}
+
+int storage_discard(struct storage *storage, off_t offset, off_t length)
+{
+    if (offset<0 || length<=0 || (uint64_t)offset>storage->size ||
+        (uint64_t)length>storage->size-(uint64_t)offset) return -EINVAL;
+    while (length)
+    {
+        uint64_t retired[64];
+        size_t count=0;
+        enter_barrier(storage);
+        int result=mutation_status(storage);
+        while (!result && length && count<64)
+        {
+            size_t bytes=4096-offset%4096;
+            if ((uint64_t)length<bytes) bytes=(size_t)length;
+            result=discard_block(storage, offset, bytes, &retired[count]);
+            if (!result) { count++; offset+=bytes; length-=bytes; }
+        }
+        if (!result) result=sync_locked(storage);
+        if (!result) result=cleanup_discarded(storage, retired, count);
+        leave_barrier(storage);
+        if (result) return result;
+    }
+    return 0;
+}
+
+// Explicit compaction can scan free bitmaps, but ordinary I/O retains the
+// upstream allocator's O(1)/run-oriented fast path.
+static uint64_t take_low_block(struct storage *storage, uint64_t before)
+{
+    struct block_map *map=&storage->map;
+    size_t limit=(size_t)(before/64+1);
+    if (limit>map->words) limit=map->words;
+    for (size_t word=0; word<limit; word++)
+    {
+        uint64_t bits=map->free_bits[word];
+        if ((uint64_t)word==before/64 && before%64)
+            bits &= (UINT64_C(1)<<(before%64))-1;
+        else if ((uint64_t)word==before/64) bits=0;
+        if (!bits) continue;
+        uint64_t slot=(uint64_t)word*64+(unsigned)__builtin_ctzll(bits);
+        if (map_take_at(map, slot, 1)) return slot+1;
+    }
+    return 0;
+}
+
+static int compact_leaf(struct storage *storage, size_t index, uint64_t *moved)
+{
+    uint64_t old=storage->root[index];
+    if (!old) return 0;
+    int result=load_leaf(storage, index, 0);
+    if (result) return result;
+    uint64_t target=take_low_block(storage, old-1);
+    if (!target) return 0;
+    struct leaf *leaf=&storage->leaves[index];
+    storage->root[index]=target;
+    release_blocks(storage, old, 1);
+    if (!leaf->dirty) { storage->dirty_leaves[storage->dirty_count++]=index; leaf->dirty=1; }
+    leaf->page->dirty=1;
+    storage->changed=1;
+    *moved+=4096;
+    return 0;
+}
+
+static int compact_block(struct storage *storage, uint64_t offset, uint32_t flags, uint64_t *moved)
+{
+    static const unsigned char zero[4096];
+    size_t index=offset/(4096*512), entry=(offset/4096)%512;
+    int result=load_leaf(storage, index, 0);
+    if (result) return result;
+    struct leaf_page *page=storage->leaves[index].page;
+    uint64_t old=page ? page->entries[entry] : 0;
+    if (!old) return 0;
+    if (!(flags&RECLAIM_ZEROES) && !(flags&RECLAIM_COMPACT)) return 0;
+    // Skip expensive reads of blocks that cannot be moved (but scan-zeroes
+    // still examines them if explicitly requested).
+    if (!(flags&RECLAIM_ZEROES))
+    {
+        struct block_map *map=&storage->map;
+        size_t last=old/64+1;
+        int available=0;
+        if (last>map->words) last=map->words;
+        for (size_t word=0;word<last && !available;word++)
+            if (map->free_bits[word] && (uint64_t)word*64<old-1) available=1;
+        if (!available) return 0;
+    }
+    unsigned char block[4096];
+    result=read_physical(storage, old, block, sizeof(block), 0);
+    if (result) return result;
+    if ((flags&RECLAIM_ZEROES) && !memcmp(block, zero, sizeof(block)))
+    { uint64_t retired; return discard_block(storage, offset, sizeof(block), &retired); }
+    if (!(flags&RECLAIM_COMPACT)) return 0;
+    result=writable_leaf(storage, index);
+    if (result) return result;
+    uint64_t target=take_low_block(storage, old-1);
+    if (!target) return 0;
+    result=write_physical(storage, target, block, sizeof(block), 0);
+    if (result) { release_blocks(storage, target, 1); return result; }
+    storage->leaves[index].page->entries[entry]=target;
+    release_blocks(storage, old, 1);
+    *moved+=4096;
+    return 0;
+}
+
+#define RECLAIM_PHYSICAL (UINT64_C(1)<<63)
+
+// Bounded physical pass. No transparent fallback to moving live data on FAT.
+static int reclaim_window(struct storage *storage, struct reclaim_request *request)
+{
+    uint64_t cursor=request->cursor&~RECLAIM_PHYSICAL;
+    if (cursor>storage->map.slots) return -EINVAL;
+    if (cursor==storage->map.slots) { request->done=1; return 0; }
+    size_t index=cursor/storage->capacity;
+    if (index>=storage->part_count) { request->done=1; return 0; }
+    struct part *part=&storage->parts[index];
+    uint64_t first=(uint64_t)index*storage->capacity;
+    uint64_t end=first+part->blocks;
+    uint64_t limit=cursor<end && end-cursor>4096 ? cursor+4096 : end;
+    int result=0;
+    while (cursor<limit)
+    {
+        if (slot_pinned(storage, cursor)) { cursor++; continue; }
+        uint64_t start=cursor++;
+        while (cursor<limit && !slot_pinned(storage, cursor)) cursor++;
+        result=punch_physical(storage, index, start-first, cursor-start);
+        if (result) return result;
+    }
+    if (cursor>=end)
+    {
+        result=trim_online_tail(storage, index);
+        cursor=first+storage->capacity;
+    }
+    if (!result && part->dirty)
+    {
+        if (fsync(part->fd)) result=latch_failure(storage, -errno);
+        else part->dirty=0;
+    }
+    if (cursor>storage->map.slots) cursor=storage->map.slots;
+    request->cursor=RECLAIM_PHYSICAL|cursor;
+    request->done=cursor==storage->map.slots;
+    return result;
+}
+
+int storage_reclaim(struct storage *storage, struct reclaim_request *request)
+{
+    if (!request || (request->flags & ~(RECLAIM_COMPACT|RECLAIM_ZEROES))) return -EINVAL;
+    request->moved_bytes=0; request->done=0;
+    enter_barrier(storage);
+    int result=mutation_status(storage);
+    if (result) goto done;
+    // Session Manager probes the exact virtual EOF without touching storage.
+    if (request->cursor==storage->size) { request->done=1; goto done; }
+    if (!(request->cursor&RECLAIM_PHYSICAL))
+    {
+        if (request->cursor>storage->size || request->cursor%4096 ||
+            (!request->flags && request->cursor)) { result=-EINVAL; goto done; }
+        if (!request->flags) request->cursor=RECLAIM_PHYSICAL;
+    }
+    if ((request->cursor&RECLAIM_PHYSICAL) &&
+        (request->cursor&~RECLAIM_PHYSICAL)>storage->map.slots)
+    { result=-EINVAL; goto done; }
+    result=sync_locked(storage);
+    if (result) goto done;
+    if (request->cursor&RECLAIM_PHYSICAL) result=reclaim_window(storage, request);
+    else
+    {
+        for (int step=0; !result && step<64 && request->cursor<storage->size;step++)
+        {
+            uint64_t offset=request->cursor;
+            if (!storage->root[offset/(4096*512)])
+            {
+                uint64_t next=(offset/(4096*512)+1)*(4096*512);
+                request->cursor=next<storage->size ? next : storage->size;
+                continue;
+            }
+            result=compact_block(storage, offset, request->flags, &request->moved_bytes);
+            if (result) break;
+            request->cursor+=4096;
+            if ((request->flags&RECLAIM_COMPACT) &&
+                (!(request->cursor%(4096*512)) || request->cursor==storage->size))
+                result=compact_leaf(storage, offset/(4096*512), &request->moved_bytes);
+        }
+        if (!result) result=sync_locked(storage);
+        if (!result && request->cursor==storage->size) request->cursor=RECLAIM_PHYSICAL;
+    }
+done:
+    leave_barrier(storage);
+    return result;
+}
+
 // Remove obsolete recovery files only after the current root is durable.
 static int discard_checkpoints(struct storage *storage)
 {
@@ -740,7 +1055,8 @@ static int discard_checkpoints(struct storage *storage)
 int storage_sync(struct storage *storage)
 {
     enter_barrier(storage);
-    int result=sync_locked(storage);
+    int result=mutation_status(storage);
+    if (!result) result=sync_locked(storage);
     leave_barrier(storage);
     return result;
 }
@@ -748,6 +1064,7 @@ int storage_sync(struct storage *storage)
 // Publish a saved root, then persist the active lineage before acknowledging creation.
 static int create_snapshot_locked(struct storage *storage, const char *name)
 {
+    if (mutation_status(storage)) return -EROFS;
     if (snapshot_named(storage, name)) return -EEXIST;
     if (storage->max_id==UINT64_MAX) return -EOVERFLOW;
     int result=open_snapshots(storage, 1);
@@ -1184,7 +1501,8 @@ int storage_finish(struct storage *storage)
 {
     enter_barrier(storage);
     if (storage->finished) { leave_barrier(storage); return 0; }
-    int result=storage->automatic_snapshots ? session_snapshot(storage) : sync_locked(storage);
+    int result=mutation_status(storage);
+    if (!result) result=storage->automatic_snapshots ? session_snapshot(storage) : sync_locked(storage);
     if (!result) result=publish_current(storage);
     if (!result) storage->finished=1;
     leave_barrier(storage);

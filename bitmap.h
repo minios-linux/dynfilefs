@@ -20,6 +20,7 @@ int map_init(struct block_map *map, const uint64_t *bits, uint64_t slots);
 void map_destroy(struct block_map *map);
 int map_grow(struct block_map *map, uint64_t slots);
 void map_make_available(struct block_map *map, uint64_t first, uint64_t count);
+void map_forget_available(struct block_map *map, uint64_t first, uint64_t count);
 size_t map_take(struct block_map *map, size_t maximum, uint64_t *first);
 size_t map_take_at(struct block_map *map, uint64_t first, size_t maximum);
 // Reserve only slots not previously exposed by map_make_available().

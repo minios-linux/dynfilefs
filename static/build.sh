@@ -60,6 +60,8 @@ download "https://musl.libc.org/releases/musl-$musl_version.tar.gz" \
     d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
 download "https://github.com/libfuse/libfuse/releases/download/fuse-$fuse_version/fuse-$fuse_version.tar.gz" \
     bcd19582c5e30f7fe45dd86a5540e998590aa01903afc7ebcbeea6c8ac5421ee
+download "https://github.com/libfuse/libfuse/releases/download/fuse-2.9.9/fuse-2.9.9.tar.gz" \
+    d0e69d5d608cc22ff4843791ad097f554dd32540ddc9bed7638cc6fea7c1b4b5
 if [ "$pack" = 1 ]; then
     download "https://github.com/upx/upx/releases/download/v$upx_version/upx-$upx_version-${upx_arch}_linux.tar.xz" "$upx_hash"
 fi
@@ -87,10 +89,32 @@ echo "Building static libfuse $fuse_version..."
     meson install -C fuse-build
 ) >>build.log 2>&1
 
+echo "Building format-400 compatibility backend..."
+(
+    cd fuse-2.9.9
+    ./configure --prefix="$prefix" --bindir=/usr/bin --host=i686-linux-musl \
+        --disable-shared --enable-static --disable-util --disable-example --disable-mtab
+    make -j "$jobs"
+    make install
+) >>build.log 2>&1
+"$CC" $CFLAGS -std=gnu99 -D_FILE_OFFSET_BITS=64 -D_REENTRANT \
+    -I"$prefix/include/fuse" "$project_dir/legacy/dynfilefs.c" "$prefix/lib/libfuse.a" \
+    $LDFLAGS -pthread -lrt -ldl -o dynfilefs400 >>build.log 2>&1
+strip --strip-all dynfilefs400
+./dynfilefs400 >legacy-usage.txt 2>&1 || test "$?" -eq 1
+grep 'dynfilefs 4.6.0' legacy-usage.txt
+readelf -h dynfilefs400 | grep -Eq 'Class:[[:space:]]+ELF32'
+readelf -l dynfilefs400 >legacy-elf.txt
+readelf -d dynfilefs400 >>legacy-elf.txt
+if grep -Eq 'INTERP|\(NEEDED\)' legacy-elf.txt; then exit 1; fi
+if [ "$pack" = 1 ]; then
+    "./upx-$upx_version-${upx_arch}_linux/upx" --best --lzma dynfilefs400
+    "./upx-$upx_version-${upx_arch}_linux/upx" -t dynfilefs400
+fi
 echo "Linking 32-bit x86 DynFileFS..."
 "$CC" $CFLAGS -std=gnu99 -D_FILE_OFFSET_BITS=64 -D_REENTRANT \
     -I"$prefix/include/fuse3" "$project_dir/dynfilefs.c" "$project_dir/storage.c" \
-    "$project_dir/durable.c" "$project_dir/format.c" "$project_dir/bitmap.c" "$project_dir/journal.c" "$project_dir/migration.c" "$project_dir/info.c" "$project_dir/freeze.c" "$project_dir/report.c" "$prefix/lib/libfuse3.a" \
+    "$project_dir/durable.c" "$project_dir/format.c" "$project_dir/bitmap.c" "$project_dir/journal.c" "$project_dir/migration.c" "$project_dir/info.c" "$project_dir/reclaim.c" "$project_dir/upgrade.c" "$project_dir/legacy.c" "$project_dir/freeze.c" "$project_dir/report.c" "$prefix/lib/libfuse3.a" \
     $LDFLAGS -pthread -lrt -ldl -o dynfilefs >>build.log 2>&1
 strip --strip-all dynfilefs
 
@@ -113,6 +137,7 @@ if [ "$pack" = 1 ]; then
     "./upx-$upx_version-${upx_arch}_linux/upx" -t dynfilefs
     check_binary
 fi
-chmod 755 dynfilefs
+chmod 755 dynfilefs dynfilefs400
+mv -f dynfilefs400 "$script_dir/dynfilefs400"
 mv -f dynfilefs "$script_dir/dynfilefs"
 echo "Built $script_dir/dynfilefs ($(wc -c < "$script_dir/dynfilefs") bytes)"

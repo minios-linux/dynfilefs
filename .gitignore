@@ -18,3 +18,7 @@ missing
 static/.build.*/
 __pycache__/
 .tmp/
+
+/dynfilefs400
+autom4te.cache/
+.dirstamp

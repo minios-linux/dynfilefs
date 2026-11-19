@@ -1,0 +1,17 @@
+Source: dynfilefs
+Section: utils
+Priority: optional
+Maintainer: crims0n <crims0n@minios.dev>
+Build-Depends: debhelper-compat (= 13), pkgconf, python3, libfuse3-dev (>= 3.8), libfuse-dev (>= 2.9)
+Standards-Version: 4.6.2
+Homepage: https://github.com/minios-linux/dynfilefs
+Rules-Requires-Root: no
+
+Package: dynfilefs
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: dynamically allocated virtual disk through FUSE
+ DynFileFS exposes upstream release 6.04 format-600 storage as a virtual disk through
+ FUSE 3. MiniOS additions provide snapshot-safe discard, online reclaim
+ and explicit compaction without changing the storage format. The virtual
+ image can be attached to a loop device. A mount helper is included.

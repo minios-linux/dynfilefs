@@ -153,6 +153,20 @@ void map_make_available(struct block_map *map, uint64_t first, uint64_t count)
     }
 }
 
+// Removing a truncated physical tail must also remove its advertised free slots.
+// Retain allocator bin ordering via set_available; do not touch snapshot pins.
+void map_forget_available(struct block_map *map, uint64_t first, uint64_t count)
+{
+    while (count)
+    {
+        size_t word=(size_t)(first/64);
+        unsigned length=(unsigned)(count < 64-first%64 ? count : 64-first%64);
+        uint64_t mask=(UINT64_MAX>>(64-length))<<(first%64);
+        set_available(map, word, map->free_bits[word]&~mask);
+        first+=length; count-=length;
+    }
+}
+
 // Measure one physical free run, touching at most the requested number of blocks.
 static size_t available_run(const struct block_map *map, uint64_t first, size_t maximum)
 {

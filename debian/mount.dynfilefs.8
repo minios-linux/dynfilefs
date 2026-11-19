@@ -1,0 +1,13 @@
+.TH MOUNT.DYNFILEFS 8 "November 2026" "MiniOS DynFileFS 6.04" "System Administration"
+.SH NAME
+mount.dynfilefs \- mount helper for thin DynFileFS containers
+.SH SYNOPSIS
+.B mount.dynfilefs
+[options] STORAGE DIRECTORY
+.SH DESCRIPTION
+The helper is a symlink to dynfilefs(8). It opens format-600 and format-500
+storage through FUSE 3; existing format-400 containers use the installed
+compatibility backend without automatic conversion.
+.SH SEE ALSO
+.BR dynfilefs (8),
+.BR mount (8)

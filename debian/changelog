@@ -1,0 +1,82 @@
+dynfilefs (6.04-1~minios1) unstable; urgency=medium
+
+  * Rebase MiniOS backend on the tagged upstream 6.04 release (8cdac32).
+  * Adapt safe discard, trim and manual reclamation to saved snapshot pins.
+  * Preserve format-400 compatibility and source-preserving offline upgrades.
+  * Preserve upstream bounded index cache, rollback history and root transitions.
+  * Test format 400, 500 and 600 interoperability with real FUSE and fault tests.
+  * Build the Debian package dynamically for Trixie with libfuse3 and libfuse2.
+  * Keep Bionic using static i686/musl DynFileFS backends in initrd only.
+  * Record paired performance results against original format 500 and upstream 6.04.
+
+ -- crims0n <crims0n@minios.dev>  Fri, 20 Nov 2026 02:18:26 +0300
+
+dynfilefs (6.00~git20261112.49e5546-1~minios1) unstable; urgency=medium
+
+  * Package upstream development snapshot 49e554647e6638eef3acff02c8e512a9cb5b586a.
+    Use 6.00~git20261112.49e5546, not an unreleased upstream 6.00 tarball.
+  * Retain rollback-aware discard, reclaim, compaction and upstream format 600.
+  * Retain verified source-preserving format-400 upgrades and compatibility helper.
+  * Include the backing-directory fix for initrd root changes and its regressions.
+  * Record the unpublished 6.00-1~minios1..3 package history separately.
+  * Add paired format-500/upstream-600/MiniOS-600 performance measurements.
+
+ -- crims0n <crims0n@minios.dev>  Fri, 13 Nov 2026 17:12:36 +0300
+
+dynfilefs (5.01-1~minios1) unstable; urgency=medium
+
+  * Experimental format-500 implementation based on Tomas-M 5.01.
+  * Port MiniOS reclaim, discard, compaction and ordered index publication.
+  * Batch physically sequential reads, overwrites and new allocations.
+  * Switch to libfuse3; format-400 sessions remain supported by 4.6 master.
+
+ -- crims0n <crims0n@minios.dev>  Sun, 08 Nov 2026 05:30:00 +0300
+
+dynfilefs (4.6.0-1) unstable; urgency=medium
+
+  * Add format-400-compatible discard, physical block reuse, hole punching,
+    and free-tail truncation through FUSE.
+  * Add explicit online reclaim and compaction commands with optional scanning
+    for all-zero blocks. Preserve data/index durability ordering and serialize
+    reads with block relocation and reuse.
+  * Test discard, compaction, error recovery, format compatibility, and real
+    FUSE/loop storage reclamation; document the new commands.
+  * Require FUSE 2.9 for the fallocate callback used by loop discard.
+
+ -- crims0n <crims0n@minios.dev>  Sat, 19 Sep 2026 20:27:49 +0300
+
+dynfilefs (4.5.1-2) unstable; urgency=medium
+
+  * Remove obsolete Breaks/Replaces relationships with dynblk so the FUSE
+    backend can be installed alongside the independent kernel-backed dynblk.
+
+ -- crims0n <crims0n@minios.dev>  Fri, 11 Sep 2026 18:02:38 +0300
+
+dynfilefs (4.5.1-1) unstable; urgency=medium
+
+  * Restore the dynfilefs project, package and command names for the FUSE
+    implementation, keeping the format-400 storage layout unchanged.
+  * Reserve dynblk for the separate kernel device; do not install
+    dynblk command or manual-page aliases.
+  * Replace only the previously published FUSE dynblk packages, allowing
+    the independent kernel implementation to be installed alongside.
+
+ -- crims0n <crims0n@minios.dev>  Fri, 11 Sep 2026 16:08:19 +0300
+
+dynblk (4.5.1-1) unstable; urgency=medium
+
+  * Make new-block publication crash-safe by synchronizing complete data blocks
+    before publishing their format-400 index entries.
+  * Retain failed index publications for retry and handle interrupted and short
+    writes without acknowledging incomplete storage updates.
+  * Latch uncertain I/O failures read-only and serialize physical writes with
+    the durability barrier.
+  * Fix large virtual-image range checks on 32-bit systems.
+
+ -- crims0n <crims0n@minios.dev>  Mon, 10 Aug 2026 04:15:00 +0300
+
+dynblk (4.5.0-1) unstable; urgency=medium
+
+  * Initial release.
+
+ -- crims0n <crims0n@minios.dev>  Sun, 19 Jul 2026 12:00:00 +0300
