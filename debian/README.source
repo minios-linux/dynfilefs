@@ -1,8 +1,10 @@
 Upstream source: https://github.com/Tomas-M/dynfilefs
 Release: dynfilefs-v6.04 (8cdac32b82731d8980d4a86aee6cf4e3d407b1f6)
-Package version: 6.04-1~minios1
-Format 600 is preserved. Existing format-400 stores dispatch to the sibling
-dynfilefs400 binary and can be converted explicitly with --upgrade400.
+Package version: 6.04-0minios2
+Format 600 is preserved. Formats 400 and 500 use the same automatic in-place
+conversion on first normal mount, reusing physical data for even-MiB splits.
+Odd-MiB splits are rejected without modifying the source. The only runtime
+backend is dynfilefs with FUSE 3; there is no --upgrade400 command.
 The orig tarball must be taken from the exact upstream v6.04 tag; MiniOS
 changes live in the Debian patch. This is an upstream release, not an unreleased
 development snapshot.

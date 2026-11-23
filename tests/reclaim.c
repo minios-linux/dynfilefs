@@ -237,6 +237,11 @@ static void check_destructive_failure(const char *path,int truncation)
 {
     struct storage *s=open_image(path,0);
     unsigned char block[4096],got[4096]; memset(block,0x53,sizeof(block));
+    assert(storage_write(s,block,sizeof(block),2*MIB)==sizeof(block));
+    assert(!storage_snapshot_create(s,"saved"));
+    char *list=NULL;
+    assert(storage_snapshot_list(s,1,&list)>0);
+    uint64_t id=strtoull(list,NULL,16); free(list); assert(id);
     assert(storage_write(s,block,sizeof(block),0)==sizeof(block)); assert(!storage_sync(s));
     off_t offset=0;
     if (truncation)
@@ -248,14 +253,25 @@ static void check_destructive_failure(const char *path,int truncation)
     }
     else punch_error=EIO;
     assert(storage_discard(s,offset,4096)==-EIO);
+    punch_error=truncate_error=0;
     assert(storage_write(s,block,sizeof(block),0)==-EROFS);
     assert(storage_discard(s,0,4096)==-EROFS);
     struct reclaim_request request={0}; assert(storage_reclaim(s,&request)==-EROFS);
     assert(storage_sync(s)==-EROFS && storage_finish(s)==-EROFS);
-    punch_error=truncate_error=0;
+    int writes=write_calls, syncs=sync_calls;
+    assert(storage_snapshot_rename(s,id,"renamed")==-EROFS);
+    assert(storage_snapshot_rename(s,id,"saved")==-EROFS);
+    assert(storage_snapshot_delete(s,"saved")==-EROFS);
+    assert(write_calls==writes && sync_calls==syncs);
+    assert(storage_snapshot_list(s,0,&list)==6 && !strcmp(list,"saved\n"));
+    free(list);
     storage_close(s); s=open_image(path,0);
     memset(block,0,sizeof(block));
     assert(storage_read(s,got,sizeof(got),0)==sizeof(got) && !memcmp(got,block,sizeof(got)));
+    assert(storage_snapshot_list(s,0,&list)==6 && !strcmp(list,"saved\n"));
+    free(list);
+    assert(!storage_snapshot_rename(s,id,"renamed"));
+    assert(!storage_snapshot_delete(s,"renamed"));
     finish(s);
     puts(truncation ? "PASS: truncate errors stop mutation and preserve checkpoint" :
                       "PASS: punch errors stop mutation and preserve checkpoint");
@@ -295,12 +311,42 @@ static void check_compact_faults(const char *path)
     puts("PASS: failed compaction data writes and checkpoint barriers preserve recoverable contents");
 }
 
+static void check_compact_targets(const char *path)
+{
+    struct storage *s=open_image(path,0);
+    unsigned char *wanted=calloc(1,SIZE); assert(wanted);
+    memset(wanted,0x61,2*4096);
+    memset(wanted+MIB,0x62,4096);
+    assert(storage_write(s,wanted,2*4096,0)==2*4096);
+    assert(storage_write(s,wanted+MIB,4096,MIB)==4096);
+    assert(!storage_sync(s));
+    assert(!storage_discard(s,4096,4096));
+    memset(wanted+4096,0,4096);
+
+    // Start at the end of the leaf, with no payload there. Its root moves
+    // into the first slot freed by the discard's checkpoint.
+    struct reclaim_request request={.cursor=2*MIB-4096,.flags=RECLAIM_COMPACT};
+    assert(!storage_reclaim(s,&request) && request.moved_bytes==4096);
+
+    // The hole left in the first word is now above the only live data in
+    // this batch. It must not trigger a metadata copy-on-write.
+    request=(struct reclaim_request){.flags=RECLAIM_COMPACT};
+    int writes=write_calls, syncs=sync_calls;
+    assert(!storage_reclaim(s,&request) && request.cursor==64*4096 && !request.moved_bytes);
+    assert(write_calls==writes && sync_calls==syncs);
+
+    compare(s,wanted); finish(s);
+    s=open_image(path,0); compare(s,wanted); finish(s);
+    free(wanted);
+    puts("PASS: compaction relocates leaf metadata and skips holes above the source in the same bitmap word");
+}
+
 int main(int argc,char **argv)
 {
     assert(argc==2); setvbuf(stdout,NULL,_IOLBF,0); char path[PATH_MAX];
 #define RUN(name) do { snprintf(path,sizeof(path),"%s/" #name,argv[1]); name(path); } while (0)
     RUN(check_discard); RUN(check_snapshots); RUN(check_zero_scan); RUN(check_unsupported);
-    RUN(check_sync_failure); RUN(check_inplace_failure); RUN(check_compact_faults);
+    RUN(check_sync_failure); RUN(check_inplace_failure); RUN(check_compact_faults); RUN(check_compact_targets);
     for (int i=0;i<2;i++)
     { snprintf(path,sizeof(path),"%s/destructive-%d",argv[1],i); check_destructive_failure(path,i); }
     return 0;

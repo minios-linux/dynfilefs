@@ -1,11 +1,11 @@
 # MiniOS enhancements to upstream DynFileFS 6.04
 
 Upstream release: `dynfilefs-v6.04` / `8cdac32b82731d8980d4a86aee6cf4e3d407b1f6`
-(19 November 2026). Debian package: `6.04-1~minios1`. The storage format is **600**;
+(19 November 2026). Debian package: `6.04-0minios2`. The storage format is **600**;
 there is no MiniOS-only on-disk metadata and no custom fork of upstream's
 snapshot, journal, allocator, or bounded 32 MiB index cache. The development
 6.00 fork is kept separately in the `minios-6.00` branch; this work uses a fresh
-upstream 6.04 base. The format-400 backend is a separate legacy executable.
+upstream 6.04 base. The only runtime backend is `dynfilefs` using FUSE 3.
 
 ## Why MiniOS needs DynFileFS
 
@@ -58,46 +58,23 @@ mutations and does not publish a potentially unsafe working checkpoint.
 Upstream's retryable COW, journal and snapshot-publication errors keep their
 existing behavior. No background maintenance daemon is introduced.
 
-## Format-400 compatibility and explicit upgrade
+## Automatic migration
 
-An existing format-400 image is **never silently converted** at boot. The main
-`dynfilefs` inspects the format without modifying the storage, then executes the
-installed sibling `dynfilefs400` built from the MiniOS 4.6.0 format-400 code.
-Both helpers must be installed together, including in initrd. New images use
-format 600. Existing format 500 retains upstream's automatic conversion to 600.
+On the first normal mount of a format-400 or format-500 image with an
+**even-MiB split**, `dynfilefs` uses the same path to convert its metadata
+in place to format 600. This includes MiniOS's standard 4000 MiB
+split. The converter checks the legacy parts and all index entries, refuses
+duplicate mappings and respects the old daemon's main-inode lock. Existing
+payload blocks stay at their physical offsets: no full data copy is required.
+New metadata is synchronized before committing the format-600 main header.
+Interrupted conversions can retry using their owned migration marker.
 
-To migrate an **inactive** 400 container:
-
-```sh
-dynfilefs --upgrade400 /storage/old/changes.dat /storage/new
-# The verified new backing file is /storage/new/changes.dat.
-```
-
-The target directory must not exist. The conversion takes the old format-400
-storage lock, validates all parts and indexes, copies logical bytes into an
-isolated directory, closes, reopens and byte-compares every logical block
-(including holes), then publishes a no-replace directory rename. The original
-metadata and parts are never written or removed. Errors or interruption cannot
-turn an unverified result into the final directory. A failed attempt can leave a
-private `NEW.upgrade-*` directory; inspect/delete it only after verifying that
-it is not active. A post-publication directory fsync error retains the finished
-candidate with a warning rather than deleting data. A new target needs space.
-
-LUKS2 ciphertext is copied opaquely: no password is requested, discard-through-
-crypt is not silently enabled, and the LUKS UUID stays the same. Never attach
-both duplicate filesystem UUIDs as writable devices at once. The old format-400
-copy is your rollback option until the new one has been boot-tested.
-
-In MiniOS Session Manager 2.7.2+:
-
-```sh
-minios-session upgrade-storage 3 --json
-```
-
-This creates a **different numbered session**, preserves the original default
-selection and the encryption metadata, and returns `new_session` without
-activating it. The *actual boot initrd* must contain the new DynFileFS helper
-before selecting a 600 session; older format-400-only initrds cannot boot it.
+An **odd-MiB split** has unaligned physical offsets and is rejected without
+modifying the source. There is no legacy runtime backend or `--upgrade400`
+command. New volumes use format 600. LUKS2 ciphertext remains opaque during
+conversion; no password or discard passthrough is required. Older binaries
+cannot open converted stores, so retain a backup and ensure the boot initrd
+contains the new helper before converting.
 
 ## Validation
 
@@ -113,14 +90,16 @@ sudo unshare --mount --propagation private python3 tests/snapshots.py ./static/d
 sudo unshare --mount --propagation private python3 tests/pivot-root.py ./static/dynfilefs
 sudo unshare --mount --propagation private python3 tests/reclaim-integration.py \
   ./static/dynfilefs --peer /path/to/author-6.04
+git show 6b38fa6:static/dynfilefs400 > /tmp/opencode/dynfilefs400-test
+chmod +x /tmp/opencode/dynfilefs400-test
 sudo unshare --mount --propagation private python3 tests/upgrade-integration.py \
-  ./static/dynfilefs --legacy ./static/dynfilefs400 --peer /path/to/author-6.04
+  ./static/dynfilefs --legacy /tmp/opencode/dynfilefs400-test --peer /path/to/author-6.04
 ```
 
 Static i686 builds use `JOBS=4 sh static/build.sh`; the script validates pinned
-source archives and checksum, creates both binaries and replaces published files
+source archives and checksum, creates the runtime binary and replaces published files
 only after successful tests. The Bionic-based MiniOS image includes DynFileFS **only in initrd**: the
-pinned static i686/musl binaries `dynfilefs` and `dynfilefs400` are installed
+pinned static i686/musl binary `dynfilefs` is installed
 by both LiveKit and Dracut initrd builders. No DynFileFS `.deb` is installed
 in the Bionic root filesystem. MiniOS Session Manager can use the retained
 `/run/initramfs/bin/dynfilefs` executable when an external mount/reclaim is
@@ -128,8 +107,8 @@ required; without an accessible helper it still lists and activates sessions,
 but gracefully disables operations needing a DynFileFS executable.
 
 For Debian Trixie, the `dynfilefs` package is compiled from C source against
-system libfuse3/libfuse2, using the normal debhelper workflow. The static
-binaries for initrd are produced separately by the pinned `static/build.sh`
+system libfuse3, using the normal debhelper workflow. The static
+binary for initrd is produced separately by the pinned `static/build.sh`
 toolchain; the Debian package does not depend on the bundled static executables.
 
 For Debian source packages use a tarball from the

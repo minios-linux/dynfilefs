@@ -13,6 +13,7 @@ struct block_map
     unsigned char *free_run, *dirty_flags;
     size_t free_heads[64], free_tails[64], free_count, dirty_count;
     uint64_t free_bins;
+    uint64_t *low_index;
 };
 
 // The caller serializes access and bounds every range by slots.
@@ -23,6 +24,9 @@ void map_make_available(struct block_map *map, uint64_t first, uint64_t count);
 void map_forget_available(struct block_map *map, uint64_t first, uint64_t count);
 size_t map_take(struct block_map *map, size_t maximum, uint64_t *first);
 size_t map_take_at(struct block_map *map, uint64_t first, size_t maximum);
+// Enable lowest-slot lookup once, then find the lowest free slot strictly below before.
+int map_enable_low_index(struct block_map *map);
+int map_find_low(const struct block_map *map, uint64_t before, uint64_t *slot);
 // Reserve only slots not previously exposed by map_make_available().
 void map_reserve(struct block_map *map, uint64_t first, uint64_t count);
 void map_release(struct block_map *map, uint64_t first, uint64_t count);

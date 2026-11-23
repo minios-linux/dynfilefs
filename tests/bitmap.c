@@ -35,14 +35,18 @@ static void check_failures(void)
     map_make_available(&map, 0, 64);
     assert(map_take_at(&map, 1, 1)==1);
     map_release(&map, 1, 1);
+    failure_after=1;
+    assert(map_enable_low_index(&map)==-ENOMEM && !map.low_index);
+    assert(!map_enable_low_index(&map));
     struct block_map before=map;
-    for (unsigned allocation=1; allocation <= 10; allocation++)
+    for (unsigned allocation=1; allocation <= 11; allocation++)
     {
         failure_after=allocation;
         assert(map_grow(&map, 1024)==-ENOMEM);
         assert(!memcmp(&map, &before, sizeof(map)));
         assert(map.read_pins[0]==1 && map.checkpoint[0]==1 && map.used[0]==1 && map.free_bits[0]==~UINT64_C(1));
         assert(map.dirty_count==1 && map.dirty_flags[0] && map.dirty_words[0]==0);
+        assert(map_find_low(&map, 64, &first) && first==1);
     }
     assert(map_take(&map, 64, &first)==63 && first==1);
     assert(!map_grow(&map, 1024));
@@ -226,6 +230,35 @@ static void check_fragmentation(void)
     map_destroy(&map);
 }
 
+// Compact lookup follows physical order, not bin insertion order, across large gaps.
+static void check_low_index(void)
+{
+    const uint64_t low=71, middle=2048*64+63, high=4096*64+1;
+    struct block_map map;
+    uint64_t first;
+    assert(!map_init(&map, NULL, high+1));
+    map_make_available(&map, high, 1);
+    map_make_available(&map, low, 1);
+    map_make_available(&map, middle, 1);
+    assert(!map_enable_low_index(&map));
+    assert(!map_find_low(&map, low, NULL));
+    assert(map_find_low(&map, low+1, &first) && first==low);
+    assert(map_take_at(&map, low, 1)==1);
+    assert(!map_find_low(&map, middle, NULL));
+    assert(map_find_low(&map, middle+1, &first) && first==middle);
+    map_checkpoint(&map);
+    map_release(&map, low, 1);
+    assert(map_find_low(&map, high+1, &first) && first==middle);
+    map_checkpoint(&map);
+    assert(map_find_low(&map, high+1, &first) && first==low);
+    assert(!map_grow(&map, high*2));
+    map_forget_available(&map, low, middle-low+1);
+    assert(map_find_low(&map, high+1, &first) && first==high);
+    assert(map_take(&map, 1, &first)==1 && first==high);
+    assert(!map_find_low(&map, UINT64_MAX, NULL));
+    map_destroy(&map);
+}
+
 // Net-zero changes remain queued once; checkpoints must not expose unallocated gaps.
 static void check_dirty_words(void)
 {
@@ -305,6 +338,7 @@ static void check_randomized(void)
     for (size_t i=0; i < SLOTS; i++)
         if (pins[i]) map_pin_read(&map, i, 1);
     for (size_t i=0; i < SLOTS; i+=128) map_make_available(&map, i, 96);
+    assert(!map_enable_low_index(&map));
     uint32_t seed=7;
     for (unsigned step=0; step < 20000; step++)
     {
@@ -354,13 +388,19 @@ static void check_randomized(void)
             physical[slot]=used[slot]=1;
             map_reserve(&map, slot, 1);
         }
+        uint64_t lowest=SLOTS;
         for (size_t i=0; i < SLOTS; i++)
         {
             if (operation!=3 && before[i]!=used[i]) dirty[i/64]=1;
             assert(map_test(map.read_pins, i)==pins[i] && map_test(map.checkpoint, i)==checkpoint[i]);
             assert(map_test(map.used, i)==used[i]);
-            assert(map_test(map.free_bits, i)==(physical[i] && !pins[i] && !checkpoint[i] && !used[i]));
+            int available=physical[i] && !pins[i] && !checkpoint[i] && !used[i];
+            assert(map_test(map.free_bits, i)==available);
+            if (available && lowest==SLOTS) lowest=i;
         }
+        uint64_t first;
+        assert(map_find_low(&map, slot, &first)==(lowest<slot));
+        if (lowest<slot) assert(first==lowest);
         size_t count=0;
         unsigned char listed[8]={0};
         for (size_t word=0; word < 8; word++)
@@ -387,6 +427,7 @@ static void check_reusable(void)
     assert(!map_init(&map, NULL, 128));
     assert(!map.read_pins[0] && !map_reusable_bytes(&map));
     map_make_available(&map, 0, 128);
+    assert(!map_enable_low_index(&map));
     assert(map_reusable_bytes(&map)==128*4096);
     assert(map_take(&map, 1, &first)==1 && first==0);
     map_pin_read(&map, first, 1);
@@ -395,9 +436,11 @@ static void check_reusable(void)
     assert(map_reusable_bytes(&map)==127*4096 && map_protected(&map, first));
     map_set_snapshots(&map, snapshots);
     assert(map_reusable_bytes(&map)==126*4096);
+    assert(map_find_low(&map, 128, &first) && first==2);
     snapshots[0]=0;
     map_set_snapshots(&map, snapshots);
     assert(map_reusable_bytes(&map)==127*4096);
+    assert(map_find_low(&map, 128, &first) && first==1);
     assert(!map_grow(&map, 256) && map_reusable_bytes(&map)==127*4096);
     map_destroy(&map);
 }
@@ -411,6 +454,7 @@ int main(void)
     check_capacity();
     check_reuse();
     check_fragmentation();
+    check_low_index();
     check_dirty_words();
     check_randomized();
     check_reusable();

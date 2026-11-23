@@ -21,6 +21,64 @@ static void set_used(struct block_map *map, size_t word, uint64_t bits)
     map->used[word]=bits;
 }
 
+// Each level has one bit per nonempty word in the level below, starting at free_bits.
+static size_t summary_words(size_t words)
+{
+    return (words-1)/64+1;
+}
+
+static void index_available(struct block_map *map, size_t word, int available)
+{
+    uint64_t *level=map->low_index;
+    size_t words=map->capacity;
+    for (;;)
+    {
+        words=summary_words(words);
+        uint64_t mask=UINT64_C(1)<<(word%64), old=level[word/64];
+        uint64_t bits=available ? old|mask : old&~mask;
+        level[word/64]=bits;
+        if (words==1 || !!old==!!bits) break;
+        level+=words;
+        word/=64;
+    }
+}
+
+// Only explicit compaction needs physical ordering. Seed the index from the
+// upstream run bins without imposing any ordering on ordinary allocations.
+int map_enable_low_index(struct block_map *map)
+{
+    if (map->low_index || !map->capacity) return 0;
+    size_t words=map->capacity, length=0;
+    do
+    {
+        words=summary_words(words);
+        length+=words;
+    } while (words>1);
+    map->low_index=calloc(length, sizeof(*map->low_index));
+    if (!map->low_index) return -ENOMEM;
+    for (uint64_t bins=map->free_bins; bins; bins&=bins-1)
+        for (size_t link=map->free_heads[__builtin_ctzll(bins)]; link; link=map->free_next[link-1])
+            index_available(map, link-1, 1);
+    return 0;
+}
+
+static size_t lowest_word(const uint64_t *level, size_t words)
+{
+    words=summary_words(words);
+    size_t parent=words>1 ? lowest_word(level+words, words) : 0;
+    return parent*64+(unsigned)__builtin_ctzll(level[parent]);
+}
+
+int map_find_low(const struct block_map *map, uint64_t before, uint64_t *slot)
+{
+    if (!before || !map->free_bins || !map->low_index) return 0;
+    size_t word=lowest_word(map->low_index, map->capacity);
+    uint64_t first=(uint64_t)word*64+(unsigned)__builtin_ctzll(map->free_bits[word]);
+    if (first>=before) return 0;
+    if (slot) *slot=first;
+    return 1;
+}
+
 // Index words by their longest free run; links store word+1 so zero means absent.
 static void set_available(struct block_map *map, size_t word, uint64_t bits)
 {
@@ -28,6 +86,7 @@ static void set_available(struct block_map *map, size_t word, uint64_t bits)
     for (uint64_t run=bits; run; run&=run<<1) length++;
     map->free_bits[word]=bits;
     if (length==previous) return;
+    if (map->low_index && (!length || !previous)) index_available(map, word, length!=0);
     if (previous)
     {
         size_t next=map->free_next[word], prev=map->free_prev[word];
@@ -79,6 +138,7 @@ int map_grow(struct block_map *map, uint64_t slots)
     if (words > map->capacity)
     {
         struct block_map grown=*map;
+        grown.low_index=NULL;
         grown.read_pins=calloc(capacity, sizeof(*grown.read_pins));
         grown.checkpoint=calloc(capacity, sizeof(*grown.checkpoint));
         grown.used=calloc(capacity, sizeof(*grown.used));
@@ -110,6 +170,11 @@ int map_grow(struct block_map *map, uint64_t slots)
             memcpy(grown.dirty_flags, map->dirty_flags, map->words*sizeof(*grown.dirty_flags));
         }
         grown.capacity=capacity;
+        if (map->low_index && map_enable_low_index(&grown))
+        {
+            map_destroy(&grown);
+            return -ENOMEM;
+        }
         map_destroy(map);
         *map=grown;
     }
@@ -136,6 +201,7 @@ void map_destroy(struct block_map *map)
     free(map->read_pins); free(map->checkpoint); free(map->used); free(map->snapshots); free(map->free_bits);
     free(map->free_next); free(map->free_prev); free(map->free_run);
     free(map->dirty_words); free(map->dirty_flags);
+    free(map->low_index);
     memset(map, 0, sizeof(*map));
 }
 

@@ -322,8 +322,11 @@ separate from the virtual-disk prefix.
 
 ## Existing storage
 
-Format 500 converts automatically on its first mount, without moving payload data.
-Legacy split sizes must be an even number of MiB. The resulting format 600 records
+Formats 400 and 500 use the same automatic in-place conversion to format 600
+on their first normal mount, without moving payload data. Legacy split sizes
+must be an even number of MiB; an odd-MiB split is rejected without modifying
+the source. The standard MiniOS 4000 MiB split is supported. There is no legacy
+runtime backend or `--upgrade400` command. The resulting format 600 records
 stable snapshot identities and parent links and cannot be opened by older versions.
 Version 6.03 keeps the format-600 payload but adds redo recovery and padded canonical
 records. Do not reopen a 6.03-managed store with 6.02 or an older binary.

@@ -865,23 +865,12 @@ int storage_discard(struct storage *storage, off_t offset, off_t length)
     return 0;
 }
 
-// Explicit compaction can scan free bitmaps, but ordinary I/O retains the
-// upstream allocator's O(1)/run-oriented fast path.
+// Select again after any leaf copy-on-write, which can consume the first hole.
 static uint64_t take_low_block(struct storage *storage, uint64_t before)
 {
     struct block_map *map=&storage->map;
-    size_t limit=(size_t)(before/64+1);
-    if (limit>map->words) limit=map->words;
-    for (size_t word=0; word<limit; word++)
-    {
-        uint64_t bits=map->free_bits[word];
-        if ((uint64_t)word==before/64 && before%64)
-            bits &= (UINT64_C(1)<<(before%64))-1;
-        else if ((uint64_t)word==before/64) bits=0;
-        if (!bits) continue;
-        uint64_t slot=(uint64_t)word*64+(unsigned)__builtin_ctzll(bits);
-        if (map_take_at(map, slot, 1)) return slot+1;
-    }
+    uint64_t slot;
+    if (map_find_low(map, before, &slot) && map_take_at(map, slot, 1)) return slot+1;
     return 0;
 }
 
@@ -912,25 +901,16 @@ static int compact_block(struct storage *storage, uint64_t offset, uint32_t flag
     struct leaf_page *page=storage->leaves[index].page;
     uint64_t old=page ? page->entries[entry] : 0;
     if (!old) return 0;
-    if (!(flags&RECLAIM_ZEROES) && !(flags&RECLAIM_COMPACT)) return 0;
     // Skip expensive reads of blocks that cannot be moved (but scan-zeroes
     // still examines them if explicitly requested).
-    if (!(flags&RECLAIM_ZEROES))
-    {
-        struct block_map *map=&storage->map;
-        size_t last=old/64+1;
-        int available=0;
-        if (last>map->words) last=map->words;
-        for (size_t word=0;word<last && !available;word++)
-            if (map->free_bits[word] && (uint64_t)word*64<old-1) available=1;
-        if (!available) return 0;
-    }
+    int can_move=(flags&RECLAIM_COMPACT) && map_find_low(&storage->map, old-1, NULL);
+    if (!(flags&RECLAIM_ZEROES) && !can_move) return 0;
     unsigned char block[4096];
     result=read_physical(storage, old, block, sizeof(block), 0);
     if (result) return result;
     if ((flags&RECLAIM_ZEROES) && !memcmp(block, zero, sizeof(block)))
     { uint64_t retired; return discard_block(storage, offset, sizeof(block), &retired); }
-    if (!(flags&RECLAIM_COMPACT)) return 0;
+    if (!can_move) return 0;
     result=writable_leaf(storage, index);
     if (result) return result;
     uint64_t target=take_low_block(storage, old-1);
@@ -1005,6 +985,11 @@ int storage_reclaim(struct storage *storage, struct reclaim_request *request)
     if (request->cursor&RECLAIM_PHYSICAL) result=reclaim_window(storage, request);
     else
     {
+        if (request->flags&RECLAIM_COMPACT)
+        {
+            result=map_enable_low_index(&storage->map);
+            if (result) goto done;
+        }
         for (int step=0; !result && step<64 && request->cursor<storage->size;step++)
         {
             uint64_t offset=request->cursor;
@@ -1201,9 +1186,11 @@ int storage_snapshot_rename(struct storage *storage, uint64_t id, const char *na
     int result=snapshot_name(name);
     if (!result && !strncmp(name, "auto-", 5)) result=-EINVAL;
     if (result) return result;
-    char *label=strdup(name);
-    if (!label) return -ENOMEM;
     enter_barrier(storage);
+    result=mutation_status(storage);
+    if (result) { leave_barrier(storage); return result; }
+    char *label=strdup(name);
+    if (!label) { leave_barrier(storage); return -ENOMEM; }
     struct storage_snapshot *entry=snapshot_id(storage, id), *collision=snapshot_named(storage, name);
     if (!entry || !entry->size) result=-ENOENT;
     else if (collision && collision!=entry) result=-EEXIST;
@@ -1232,8 +1219,12 @@ int storage_snapshot_delete(struct storage *storage, const char *name)
     int result=snapshot_name(name);
     if (result) return result;
     enter_barrier(storage);
-    struct storage_snapshot *entry=snapshot_named(storage, name);
-    result=entry ? delete_snapshot_locked(storage, entry) : -ENOENT;
+    result=mutation_status(storage);
+    if (!result)
+    {
+        struct storage_snapshot *entry=snapshot_named(storage, name);
+        result=entry ? delete_snapshot_locked(storage, entry) : -ENOENT;
+    }
     leave_barrier(storage);
     return result;
 }

@@ -13,15 +13,13 @@ dynfilefs \- thin virtual disk through FUSE with format-400 compatibility
 .br
 .B dynfilefs
 \-\-compact MOUNT/virtual.dat [\-\-scan\-zeroes]
-.br
-.B dynfilefs
-\-\-upgrade400 SOURCE_METADATA NEW_DIRECTORY
 .SH DESCRIPTION
 DynFileFS exposes virtual.dat through FUSE 3. Backing files grow as data is
 written, with independently sized parts suitable for FAT32. The default format
 is upstream 600 from release 6.04. Upstream snapshots, journaling, rolling
 checkpoints, bounded index cache and rollback restoration are preserved.
-The legacy format-400 backend is an installed sibling, not an on-disk converter.
+Formats 400 and 500 convert in place to format 600 through the same path on
+first normal mount, without copying their payload blocks.
 .SH OPTIONS
 .TP
 .BR \-f ,\ \-\-file\ PATH
@@ -68,10 +66,6 @@ This incurs additional flash writes and is never an automatic fallback.
 .BR \-\-scan-zeroes
 Scan mapped logical blocks for zero content while reclaiming. Does not infer
 the inner filesystem's free extents.
-.TP
-.BR \-\-upgrade400\ SOURCE_METADATA\ NEW_DIRECTORY
-Convert a stopped format-400 storage into a separate validated format-600
-container. Never overwrite the original; target directory must not exist.
 .SH DISCARD AND SNAPSHOTS
 FITRIM must operate on the actual inner ext4 filesystem, not combined
 AUFS/OverlayFS root. Complete 4 KiB logical blocks become holes; partial
@@ -82,12 +76,12 @@ MiniOS reclaim never deletes saved snapshots. On FAT32/exFAT unsupported hole
 punching uses slot reuse and tail truncation, and optional manual compaction.
 The logical capacity is never reduced by reclaim.
 .SH COMPATIBILITY
-Format 500 automatically converts to upstream format 600 on its first mount.
-Format 400 is opened by the installed dynfilefs400 sibling without conversion.
-To upgrade format 400, stop and detach it, use \-\-upgrade400 and verify the
-new copy before switching the MiniOS default session. LUKS2 ciphertext and
-UUID are preserved; no encryption key or discard passthrough is required.
-Upgrading does not automatically change the MiniOS boot initrd.
+Formats 400 and 500 with even-MiB splits convert in place to format 600 on
+first normal mount, reusing existing data blocks. Odd-MiB split stores are
+rejected without modifying the source. There is no legacy runtime backend or
+\-\-upgrade400 command. LUKS2 ciphertext and UUID are preserved; no encryption
+key or discard passthrough is required. Older binaries cannot open converted
+stores; ensure the boot initrd contains the new helper before conversion.
 .SH ERRORS
 After an uncertain in-place write or destructive physical reclamation error,
 the affected daemon rejects further changes rather than publishing potentially

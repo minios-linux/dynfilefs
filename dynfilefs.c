@@ -20,9 +20,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "storage.h"
-#include "legacy.h"
 #include "reclaim.h"
-#include "upgrade.h"
 #include "format.h"
 #include "durable.h"
 #include "freeze.h"
@@ -407,7 +405,6 @@ static void usage(const char *program)
     printf("usage: %s -f storage_file -m mount_dir [-s size_MiB] [-p split_MiB] [-d] [--restore NAME] [--protect ID]\n", program);
     printf("       %s -o size=size_MiB,split=split_MiB storage_file mount_dir\n", program);
     printf("       %s -f storage_file --info|--snapshots [--json]\n", program);
-    printf("       %s --upgrade400 SOURCE_METADATA NEW_DIRECTORY\n", program);
     printf("       %s --reclaim|--compact MOUNT/virtual.dat [--scan-zeroes]\n", program);
     printf("\n");
     printf("  -f, --file PATH       Storage metadata file; data parts use .0, .1, ...\n");
@@ -422,8 +419,8 @@ static void usage(const char *program)
     printf("  --restore NAME       Start from a saved point; also available as -o restore=NAME.\n");
     printf("  --protect ID         Retain an exact snapshot ID throughout this mount; repeat for more IDs.\n");
     printf("  --no-auto-snapshots  Mount without automatic startup or clean-end snapshots.\n");
-    printf("Format-400 storage uses the sibling compatibility backend, without conversion.\n");
-    printf("\nFormat-500 storage converts automatically on its first mount.\n");
+    printf("\nFormat-400 and format-500 storage convert in place on first mount.\n");
+    printf("Conversion requires an even split size in MiB; odd splits are refused.\n");
     printf("By default each session starts at a saved point; a changed clean unmount creates a new one.\n");
     printf("The latest ten automatic points are retained; manually named points stay until deleted.\n");
     printf("After interruption, the last successful fsync is recovered.\n");
@@ -467,7 +464,6 @@ int main(int argc, char **argv)
 {
     if (argc>1 && (!strcmp(argv[1], "--reclaim") || !strcmp(argv[1], "--compact")))
         return reclaim_command(argc, argv);
-    if (argc>1 && !strcmp(argv[1], "--upgrade400")) return upgrade_command(argc, argv);
     if (argc>1 && !strcmp(argv[1], "--metadata")) return durable_command(argc, argv);
     const char *file="", *mount="", *restore=NULL;
     uint64_t *protected_ids=NULL;
@@ -558,16 +554,6 @@ int main(int argc, char **argv)
     if (!*mount && optind < argc) mount=argv[optind++];
     if (!*file || !*mount || optind != argc) { usage(argv[0]); return 1; }
     if (restore && !*restore) { fprintf(stderr, "A named snapshot is required for --restore.\n"); return 1; }
-    // Existing 400 stores must not be implicitly migrated or reopened as 600.
-    struct storage_info existing;
-    if (!storage_inspect(file, &existing) && existing.version==400)
-    {
-        if (restore || protected_count)
-        { fprintf(stderr, "Saved snapshots are unavailable for format 400.\n"); return 1; }
-        int status=legacy400_exec(file, mount, size, increase, split, debug, 0);
-        fprintf(stderr, "Cannot start format-400 backend: %s\n", strerror(-status));
-        return 1;
-    }
     char *directory=realpath(mount, NULL);
     if (!directory) { fprintf(stderr, "Cannot resolve mount directory: %s\n", strerror(errno)); return 1; }
     // Pin the parent, not the FUSE root itself: an owned mount handle would prevent unmount.

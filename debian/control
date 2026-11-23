@@ -2,7 +2,7 @@ Source: dynfilefs
 Section: utils
 Priority: optional
 Maintainer: crims0n <crims0n@minios.dev>
-Build-Depends: debhelper-compat (= 13), pkgconf, python3, libfuse3-dev (>= 3.8), libfuse-dev (>= 2.9)
+Build-Depends: debhelper-compat (= 13), pkgconf, python3, libfuse3-dev (>= 3.8)
 Standards-Version: 4.6.2
 Homepage: https://github.com/minios-linux/dynfilefs
 Rules-Requires-Root: no

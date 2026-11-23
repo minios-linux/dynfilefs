@@ -1,4 +1,16 @@
-dynfilefs (6.04-1~minios1) unstable; urgency=medium
+dynfilefs (6.04-0minios2) unstable; urgency=medium
+
+  * Convert formats 400 and 500 in place through the same path on first
+    normal mount, reusing physical data blocks for even-MiB splits.
+  * Validate complete legacy indexes and stored source identities; make
+    interrupted metadata conversion retryable and reject corrupt writes.
+  * Reject odd-MiB legacy splits without modifying the source; remove the
+    legacy backend and separate --upgrade400 conversion.
+  * Cover FUSE/ext4 remount interoperability and migration fault handling.
+
+ -- crims0n <crims0n@minios.dev>  Sun, 22 Nov 2026 21:17:52 +0300
+
+dynfilefs (6.04-0minios1) unstable; urgency=medium
 
   * Rebase MiniOS backend on the tagged upstream 6.04 release (8cdac32).
   * Adapt safe discard, trim and manual reclamation to saved snapshot pins.

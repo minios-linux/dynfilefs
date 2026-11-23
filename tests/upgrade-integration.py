@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Format-400 upgrade with real legacy FUSE, ext4 tools and upstream format-600 peer."""
+"""Format-400 in-place migration with frozen legacy FUSE and an upstream peer."""
 import argparse
 import contextlib
 import hashlib
 import os
 from pathlib import Path
 import random
-import signal
 import subprocess
 import tempfile
 import time
@@ -42,7 +41,9 @@ def attached(binary, base, mount, *options):
                     process.kill()
                     process.wait()
                     raise
-            assert process.returncode == 0, process.returncode
+        if process.returncode:
+            log.seek(0)
+            raise AssertionError(log.read().decode(errors='replace'))
 
 
 def digest(path):
@@ -50,8 +51,17 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def fingerprints(base):
-    return {p.name: digest(p) for p in sorted(base.parent.glob(base.name + '*')) if p.is_file()}
+def parts(base):
+    return sorted(p for p in base.parent.glob(base.name + '.*')
+                  if p.name.removeprefix(base.name + '.').isdecimal())
+
+
+def fingerprints(paths):
+    return {path: digest(path) for path in paths}
+
+
+def fingerprinted_source(base):
+    return fingerprints([base, *parts(base)])
 
 
 def inspect(binary, base):
@@ -59,77 +69,113 @@ def inspect(binary, base):
     return {key: int(value) if value.isdecimal() else value for key, value in (line.split(':', 1) for line in text.splitlines())}
 
 
+def rejected_mount(binary, base, mount):
+    mount.mkdir(exist_ok=True)
+    try:
+        result = subprocess.run([binary, '-d', '-f', base, '-m', mount],
+                                capture_output=True, timeout=10)
+        assert result.returncode, 'Legacy source was unexpectedly mounted'
+        return result.stderr
+    finally:
+        if os.path.ismount(mount):
+            run('fusermount3', '-u', mount)
+
+
+def ext4_fixture(legacy, base, mount, split, payload):
+    with attached(legacy, base, mount, '-s', '32', '-p', split) as image:
+        run('/usr/sbin/mke2fs', '-q', '-F', '-t', 'ext4', image)
+        run('/usr/sbin/debugfs', '-w', '-R', f'write {payload} /payload', image)
+        with image.open('rb+') as stream:
+            os.fsync(stream.fileno())
+        return digest(image)
+
+
+def check_ext4(image, expected, payload, extracted):
+    assert digest(image) == expected
+    run('/usr/sbin/e2fsck', '-f', '-n', image)
+    run('/usr/sbin/debugfs', '-R', f'dump /payload {extracted}', image)
+    assert extracted.read_bytes() == payload.read_bytes()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('binary', type=Path)
-    parser.add_argument('--legacy', type=Path, required=True)
-    parser.add_argument('--peer', type=Path, required=True)
+    parser.add_argument('--legacy', type=Path, required=True,
+                        help='frozen format-400 generator from 6b38fa6 or tests/fixtures/dynfilefs400.c')
+    parser.add_argument('--peer', type=Path, required=True,
+                        help='unmodified upstream format-600 dynfilefs')
     args = parser.parse_args()
     binary, legacy, peer = (p.resolve() for p in (args.binary, args.legacy, args.peer))
-    with tempfile.TemporaryDirectory(prefix='dynfilefs-upgrade-real-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='dynfilefs-migration-real-') as tmp:
         root = Path(tmp)
-        base, mount = root/'changes.dat', root/'fuse'
+        mount, probe_mount = root/'fuse', root/'probe-fuse'
         payload = root/'payload'
         payload.write_bytes(random.Random(400600).randbytes(512*1024))
-        with attached(legacy, base, mount, '-s', '32', '-p', '3') as image:
-            run('/usr/sbin/mke2fs', '-q', '-F', '-t', 'ext4', image)
-            run('/usr/sbin/debugfs', '-w', '-R', f'write {payload} /payload', image)
-            fd = os.open(image, os.O_RDWR)
-            os.fsync(fd)
-            os.close(fd)
-        assert inspect(binary, base)['version'] == 400
-        # Normal mounting dispatches to the retained legacy implementation, not conversion.
-        with attached(binary, base, mount) as image:
-            original = digest(image)
-            refused = subprocess.run([str(binary), '--upgrade400', str(base), str(root/'busy')], capture_output=True)
-            assert refused.returncode and not (root/'busy').exists()
-        assert inspect(binary, base)['version'] == 400
-        print('PASS: existing400 dispatcher, legacy main lock, no implicit conversion', flush=True)
-        before = fingerprints(base)
-        output = root/'new-session'
-        run(binary, '--upgrade400', base, output)
-        assert fingerprints(base) == before
-        converted = output/'changes.dat'
-        assert inspect(binary, converted)['version'] == 600
-        for program in (peer, binary):
-            with attached(program, converted, mount) as image:
-                assert digest(image) == original
-                run('/usr/sbin/e2fsck', '-f', '-n', image)
-                extracted = root/'extracted'
-                if extracted.exists():
-                    extracted.unlink()
-                run('/usr/sbin/debugfs', '-R', f'dump /payload {extracted}', image)
-                assert extracted.read_bytes() == payload.read_bytes()
-        print('PASS: actual legacy ext4 -> verified600 -> upstream, e2fsck and file hash', flush=True)
-        # Deliberately interrupt a larger opaque-data copy. Only a private partial directory may remain.
+
+        odd = root/'odd.dat'
+        odd_hash = ext4_fixture(legacy, odd, mount, 3, payload)
+        assert inspect(binary, odd)['version'] == 400
+        before = fingerprinted_source(odd)
+        assert b'requires an even split size in MiB' in rejected_mount(binary, odd, probe_mount)
+        assert fingerprinted_source(odd) == before
+        assert not odd.with_suffix('.dat.migrate').exists()
+        assert inspect(binary, odd)['version'] == 400
+        with attached(legacy, odd, mount) as image:
+            assert digest(image) == odd_hash
+        print('PASS: odd-split format 400 is refused unchanged and remains readable by the legacy generator', flush=True)
+
+        aligned = root/'aligned.dat'
+        aligned_hash = ext4_fixture(legacy, aligned, mount, 4, payload)
+        assert inspect(binary, aligned)['version'] == 400
+        with attached(legacy, aligned, mount):
+            before = fingerprinted_source(aligned)
+            assert b'Cannot open storage:' in rejected_mount(binary, aligned, probe_mount)
+            assert fingerprinted_source(aligned) == before
+        assert not aligned.with_suffix('.dat.migrate').exists()
+        assert inspect(binary, aligned)['version'] == 400
+        print('PASS: a running legacy daemon blocks first-mount migration', flush=True)
+
+        extra = aligned.with_suffix('.dat.9')
+        os.link(aligned.with_suffix('.dat.0'), extra)
+        before = fingerprinted_source(aligned)
+        assert b'Cannot open storage:' in rejected_mount(binary, aligned, probe_mount)
+        assert fingerprinted_source(aligned) == before
+        assert not aligned.with_suffix('.dat.migrate').exists()
+        assert inspect(binary, aligned)['version'] == 400
+        extra.unlink()
+        print('PASS: an unowned numeric hard link prevents migration without changing format 400', flush=True)
+
+        original_parts = fingerprints(parts(aligned))
+        assert len(original_parts) > 1
+        for index, program in enumerate((binary, peer, binary)):
+            with attached(program, aligned, mount, '--no-auto-snapshots') as image:
+                check_ext4(image, aligned_hash, payload, root/f'extracted-{index}')
+            assert fingerprints(original_parts) == original_parts
+            assert inspect(binary, aligned)['version'] == 600
+        print('PASS: even-split format 400 converts in place and passes e2fsck and hash checks on both binaries', flush=True)
+
+        # Reproduce a stopped attempt with a persisted marker and a partial
+        # leaf part. Raw data should survive retry without filesystem parsing.
         opaque = root/'opaque.dat'
-        with attached(legacy, opaque, mount, '-s', '128', '-p', '32') as image:
-            fd = os.open(image, os.O_RDWR)
-            for block in range(32):
-                os.pwrite(fd, random.Random(block).randbytes(1024*1024), block*1024*1024)
-            os.fsync(fd)
-            os.close(fd)
-        before = fingerprints(opaque)
-        interrupted = root/'interrupted'
-        with tempfile.TemporaryFile() as log:
-            proc = subprocess.Popen([str(binary), '--upgrade400', str(opaque), str(interrupted)], stdout=log, stderr=log)
-            for _ in range(10000):
-                if list(root.glob('interrupted.upgrade-*')) or proc.poll() is not None:
-                    break
-                time.sleep(.001)
-            assert proc.poll() is None, 'Fixture completed before interruption could be injected'
-            proc.kill()
-            proc.wait(timeout=10)
-        assert not interrupted.exists() and fingerprints(opaque) == before
-        run(binary, '--upgrade400', opaque, interrupted)
-        assert fingerprints(opaque) == before
-        print('PASS: SIGKILL leaves source intact, final name absent, clean retry succeeds', flush=True)
-        # Opaque encrypted data needs no key: this is an exact virtual-disk copy, not export.
-        with attached(legacy, opaque, mount) as image:
+        with attached(legacy, opaque, mount, '-s', '12', '-p', '4') as image:
+            with image.open('rb+') as stream:
+                for block in range(4):
+                    data = random.Random(block).randbytes(1024*1024)
+                    assert os.pwrite(stream.fileno(), data, block*len(data)) == len(data)
+                os.fsync(stream.fileno())
             expected = digest(image)
-        with attached(peer, interrupted/'changes.dat', mount) as image:
+        assert inspect(binary, opaque)['version'] == 400
+        original_parts = fingerprints(parts(opaque))
+        marker = opaque.with_suffix('.dat.migrate')
+        marker.write_bytes(opaque.read_bytes()[:4096])
+        opaque.with_suffix(f'.dat.{len(original_parts)}').write_bytes(b'incomplete leaf')
+        with attached(binary, opaque, mount, '--no-auto-snapshots') as image:
             assert digest(image) == expected
-        print('PASS: opaque bytes copied exactly without filesystem parsing or encryption keys', flush=True)
+        assert inspect(binary, opaque)['version'] == 600
+        assert not marker.exists() and fingerprints(original_parts) == original_parts
+        with attached(peer, opaque, mount, '--no-auto-snapshots') as image:
+            assert digest(image) == expected
+        print('PASS: interrupted in-place conversion retries and preserves opaque bytes and holes', flush=True)
 
 
 if __name__ == '__main__':

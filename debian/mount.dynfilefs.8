@@ -6,8 +6,9 @@ mount.dynfilefs \- mount helper for thin DynFileFS containers
 [options] STORAGE DIRECTORY
 .SH DESCRIPTION
 The helper is a symlink to dynfilefs(8). It opens format-600 and format-500
-storage through FUSE 3; existing format-400 containers use the installed
-compatibility backend without automatic conversion.
+storage through FUSE 3. Formats 400 and 500 with even-MiB splits convert
+in place through the same path on first normal mount; odd-MiB splits are
+rejected without modifying the source.
 .SH SEE ALSO
 .BR dynfilefs (8),
 .BR mount (8)
